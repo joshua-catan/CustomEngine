@@ -1,5 +1,9 @@
---To save or to build the system
-cmake --build build
+# Install dependencies once in MSYS2 UCRT64
+# pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,glfw,glew,glm,assimp,bullet}
 
---To run the system
-./build/MyEngine.exe
+# Configure the optimized build (first run, or after a CMake change)
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+# Build and run
+cmake --build build/release --parallel 2
+./build/release/MyEngine.exe

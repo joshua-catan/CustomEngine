@@ -1,0 +1,9 @@
+# Generated builds and local editor settings
+/build/
+/output/
+/imgui.ini
+/.vscode/
+
+# Local project content and the separate checkout of this repository
+/Assets/
+/CustomEngine/
