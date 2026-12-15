@@ -113,13 +113,27 @@ void CanvasEditor::Draw(ImDrawList& draw, GameObject* selected, ImVec2 mouse) co
         }
         const ImU32 tint = ImGui::ColorConvertFloat4ToU32(color);
         if (object.kind == ObjectKind::Image && ui.image)
-            draw.AddImage(static_cast<ImTextureID>(ui.image->id), a, b, {0,0}, {1,1}, tint);
+        {
+            // ImGui can override texture wrap with a clamp sampler. Batch tiles under one texture.
+            const float nx = std::clamp(ui.tiling[0], .1f, 32.f);
+            const float ny = std::clamp(ui.tiling[1], .1f, 32.f);
+            const int cols = int(std::ceil(nx)), rows = int(std::ceil(ny));
+            const float w = (b.x-a.x)/nx, h = (b.y-a.y)/ny;
+            draw.PushTexture(static_cast<ImTextureID>(ui.image->id));
+            draw.PrimReserve(cols*rows*6,cols*rows*4);
+            for (int y=0; y<rows; ++y)
+                for (int x=0; x<cols; ++x)
+                    draw.PrimRectUV({a.x+x*w,a.y+y*h},
+                        {std::min(b.x,a.x+(x+1)*w),std::min(b.y,a.y+(y+1)*h)},
+                        {0,0},{std::min(1.f,nx-x),std::min(1.f,ny-y)},tint);
+            draw.PopTexture();
+        }
         else if (object.kind != ObjectKind::Text)
             draw.AddRectFilled(a, b, tint, object.kind == ObjectKind::Button ? 5.0f : 0.0f);
         if (object.kind == ObjectKind::Button || object.kind == ObjectKind::Text)
         {
             const float size = std::clamp(ui.fontSize * item.scale.y, 6.0f, 128.0f);
-            auto* font = ImGui::GetFont();
+            auto* font = ImGui::GetIO().Fonts->Fonts[0];
             const auto textSize = font->CalcTextSizeA(size, FLT_MAX, 0, ui.text.c_str());
             draw.PushClipRect(a, b, true);
             draw.AddText(font, size, {item.center.x - textSize.x / 2, item.center.y - textSize.y / 2},
@@ -146,10 +160,11 @@ void CanvasEditor::Inspector(GameObject& object, const Scene& scene)
     ImGui::DragFloat2("##size", ui.size, 1, object.IsWidget() ? 1.f : 100.f, 8192, "%.0f", ImGuiSliderFlags_AlwaysClamp);
     if (!object.IsWidget())
         return;
+    if (object.kind == ObjectKind::Image) return;
     ImGui::SetNextItemWidth(-1);
     ImGui::ColorEdit4("##color", ui.color, ImGuiColorEditFlags_NoInputs);
     ImGui::SameLine();
-    ImGui::TextUnformatted(object.kind == ObjectKind::Image ? "Tint" : "Color");
+    ImGui::TextUnformatted("Color");
     if (object.kind == ObjectKind::Text || object.kind == ObjectKind::Button)
     {
         char buffer[1024];

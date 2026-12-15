@@ -5,6 +5,7 @@
 #include <glm/glm.hpp>
 #include <vector>
 #include <utility>
+#include <tuple>
 
 class Scene;
 
@@ -24,10 +25,11 @@ public:
     void SetCamera(float aspect, const GameObject& camera);
     void SetLights(const Scene& scene, int shadowSize = 384);
     static constexpr int MaxLights = 8;
-    bool BeginScene(int width, int height);
+    bool BeginScene(int width, int height, glm::vec3 background = {.085f,.102f,.130f});
     void DrawGrid();
     void DrawColliders(const std::vector<GameObject*>& objects);
     void DrawObject(const GameObject& object, bool selected);
+    void DrawTransparent();
 
     // Coordinates are normalized to the viewport with the origin at its top left.
     bool Project(const glm::vec3& world, glm::vec2& screen, float& viewDepth) const;
@@ -36,6 +38,10 @@ public:
     unsigned int GetSceneTexture() const { return colorTexture; }
 
 private:
+    struct TransparentItem { const GameObject* object; bool selected; float depth; };
+    std::vector<TransparentItem> transparent;
+    void DrawSurface(const GameObject& object, bool selected);
+    int opacityLocation = -1;
     bool CreateFramebuffer(int width, int height);
     bool CreateShader();
 
@@ -51,7 +57,10 @@ private:
     int shadowViewLocation = -1;
     std::vector<glm::mat4> cachedProjections;
     std::vector<glm::mat4> cachedModels;
-    std::vector<std::pair<int, unsigned int>> cachedObjects;
+    using ShadowCaster = std::tuple<int, unsigned int, float, float, Primitive, unsigned int>;
+    std::vector<ShadowCaster> cachedObjects;
+    int tilingLocation = -1;
+    int shadowTilingLocation = -1;
 
     unsigned int shaderProgram = 0;
     unsigned int VAO = 0;

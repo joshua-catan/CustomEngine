@@ -1,7 +1,13 @@
 #include "engine/Gameplay.h"
+#include "engine/ScriptRuntime.h"
+#include "engine/ScriptSource.h"
+#include "editor/SceneHistory.h"
 #include "engine/Model.h"
 #include "engine/Transform.h"
 #include <cmath>
+#include <chrono>
+#include <fstream>
+#include "engine/AnimationImport.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -171,6 +177,8 @@ static void TestMaterial()
     Scene scene;
     auto* box = scene.CreateObject("Box");
     auto& material = box->material.emplace();
+    material.tiling[0] = 3;
+    material.tiling[1] = .5f;
     material.metallic = .8f;
     material.smoothness = .35f;
     material.castShadows = false;
@@ -179,6 +187,7 @@ static void TestMaterial()
     auto* copy = game.Find(box->id);
     Check(!copy->CastsShadows() && !copy->ActiveMaterial()->receiveShadows &&
         copy->ActiveMaterial()->smoothness == .35f, "Game keeps the material");
+    Check(copy->material->tiling[0] == 3 && copy->material->tiling[1] == .5f, "Game keeps material tiling");
     copy->material->metallic = 0;
     Check(box->material->metallic == .8f, "Independent material copies");
     box->disabled.set(size_t(Component::Material));
@@ -187,8 +196,458 @@ static void TestMaterial()
     Check(!box->material && box->Enabled(Component::Material), "Material removal clears disabled state");
 }
 
+static void TestAnimation()
+{
+    Scene scene;
+    auto* obj = scene.CreateObject("Animated");
+    Check(!obj->animator, "Animation is opt-in");
+    auto& a = obj->animator.emplace();
+    AnimationClip clip;
+    clip.fps = 10;
+    clip.end = 10;
+    clip.keys[0] = TransformKey::Read(*obj);
+    clip.keys[10] = {{4,0,0},{0,360,0},{3,1,1}};
+    clip.events = {{0,"Start"},{3,"Step"},{10,"Done"}};
+    a.clips.push_back(clip);
+    AnimationPlayer player;
+    player.Advance(*obj,.5);
+    Check(obj->position.x == 2 && obj->rotation.y == 180 && obj->scale.x == 2 &&
+        player.lastEvent == "Step" && player.eventCount == 2, "Animation interpolation and skipped events");
+    player.Advance(*obj,1.6);
+    Check(player.eventCount == 7 && player.lastEvent == "Start", "Loop events including endpoints");
+    auto second = clip;
+    second.keys[0].position.x = 17;
+    second.loop = false;
+    a.clips.push_back(second);
+    a.parameters.push_back({"Step",ParameterType::Trigger});
+    a.transitions.push_back({0,1,0});
+    player.Advance(*obj,.25);
+    Check(player.state == 1 && obj->position.x == 17 && a.parameters[0].value == 0, "Event trigger consumed");
+    player.Advance(*obj,2);
+    Check(player.frame == 10 && obj->position.x == 4, "Nonlooping animation holds the last frame");
+    a.parameters[0].value = 0;
+    auto slow = scene.Clone();
+    auto* slower = slow.Find(obj->id);
+    slower->animator->clips[0].stateSpeed = .5f;
+    Gameplay slowGame(slow);
+    slowGame.Update(.4f,{},[](int){return false;});
+    Check(std::abs(slower->position.x-.8f)<.001f && a.clips[0].stateSpeed==1,
+        "State playback speed applies to one object before its trigger");
+    slowGame.Update(.25f,{},[](int){return false;});
+    Check(slower->position.x==17, "Slowed state fires its event at the adjusted time");
+    auto game = scene.Clone();
+    Gameplay gameplay(game);
+    gameplay.Update(.4f,{},[](int){return false;});
+    Check(game.Find(obj->id)->position.x == 17 && obj->position.x == 4, "Game runs isolated animation");
+    obj->disabled.set(size_t(Component::Animator));
+    Check(!player.Advance(*obj,.5) && obj->position.x == 4, "Disabled animator");
+    a.RemoveParameter(0);
+    Check(a.transitions.empty(), "Remove dependent transitions");
+    a.entry = 1;
+    a.RemoveClip(0);
+    Check(a.entry == 0, "Repair entry index");
+    scene.RemoveComponent(*obj,Component::Animator);
+    Check(!obj->animator && obj->Enabled(Component::Animator), "Remove animator");
+
+    namespace fs = std::filesystem;
+    auto file = fs::temp_directory_path() / ("mest-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".mestanim");
+    struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove(path, ec); } } cleanup{file};
+    clip.Save(file);
+    clip.events[5] = "Event with \"quotes\"";
+    clip.Save(file);
+    auto loaded = AnimationClip::Load(file);
+    Check(loaded.keys.at(10).rotation.y == 360 && loaded.events == clip.events && loaded.fps == 10,
+        "Animation save and reload");
+    auto controller = file;
+    controller.replace_extension(".mestcontroller");
+    Cleanup removeController{controller};
+    Animator saved;
+    saved.controller = std::make_shared<fs::path>(controller);
+    saved.clips.emplace_back(loaded);
+    saved.clips.emplace_back(loaded);
+    saved.clips[1].name = "Walk forward";
+    saved.clips[1].x = 210;
+    saved.clips[1].y = -45;
+    saved.clips[1].stateSpeed = .5f;
+    saved.entry = 1;
+    saved.parameters.push_back({"Moving",ParameterType::Bool,1});
+    Check(saved.Connect(1,0)==0 && saved.Connect(1,0)==0 && saved.Connect(1,1)<0, "Unique directed state links");
+    saved.Connect(0,1);
+    saved.transitions[1].parameter = 0;
+    saved.SaveController();
+    auto restored = Animator::LoadController(controller);
+    Check(restored.entry==1 && restored.clips.size()==2 && restored.clips[1].x==210 &&
+        restored.clips[1].y==-45 && restored.clips[1].name=="Walk forward" &&
+        restored.clips[1].stateSpeed==.5f && restored.clips[1].events==clip.events &&
+        restored.parameters[0].name=="Moving" && restored.transitions.size()==2, "Controller round trip");
+    GameObject walker(35,"Walker");
+    walker.animator=restored;
+    AnimationPlayer playback{restored.entry};
+    playback.Advance(walker,1.9);
+    Check(playback.state==1,"Wait for slowed animation");
+    playback.Advance(walker,.2);
+    Check(playback.state==0,"Finish links fire on loop boundary");
+    playback.Advance(walker,.01);
+    Check(playback.state==1,"Parameter link returns to first state");
+    std::ofstream(controller)<<"MESTCONTROLLER 1 0 0 1 0 3 4 -1 0 0";
+    bool badLink=false;
+    try { Animator::LoadController(controller); } catch(const std::exception&) { badLink=true; }
+    Check(badLink,"Reject links outside the graph");
+    std::ofstream(file) << "MESTANIM 1\n30 -1 1 1 1";
+    bool rejected = false;
+    try { AnimationClip::Load(file); } catch (const std::exception&) { rejected = true; }
+    Check(rejected, "Reject invalid clips");
+
+    file.replace_extension(".bvh");
+    fs::remove(cleanup.path);
+    cleanup.path = file;
+    std::ofstream(file) << "HIERARCHY\nROOT Body\n{\n OFFSET 0 0 0\n"
+        " CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n"
+        " End Site\n {\n OFFSET 0 1 0\n }\n}\nMOTION\nFrames: 2\nFrame Time: 0.1\n"
+        "0 0 0 0 0 0\n3 0 0 0 0 0\n";
+    AnimationImport imported(file);
+    auto baked = imported.tracks.at(0).Bake({});
+    Check(std::abs(baked.keys.rbegin()->second.position.x-3) < .001f, "Import BVH node motion");
+}
+
+
+static void TestPickup()
+{
+    Scene scene;
+    auto* player = scene.CreateObject("Player");
+    player->rigidBody.emplace().gravity = false;
+    player->player.emplace();
+    auto* camera = scene.CreateSpecial(ObjectKind::Camera);
+    camera->parent = player;
+    camera->position = {0,1,0};
+    auto* hand = scene.CreateObject("Hold");
+    hand->primitive = Primitive::Empty;
+    hand->parent = camera;
+    hand->position = {.3f,-.2f,-1};
+    player->player->holdObject = hand->id;
+    auto* item = scene.CreateObject("Item");
+    item->position = {0,1,-2};
+    item->AddPickable();
+    item->pickable->offset = {.1f,0,0};
+    item->pickable->keys[PickableObject::Pickup] = 'F';
+    Check(item->BodyActive() && item->ActiveCollider() == Collider::Box, "Pickup adds physics");
+    auto* wall = scene.CreateObject("Wall");
+    wall->position = {0,1,-1};
+    {
+        Gameplay game(scene);
+        Advance(game,1,'F');
+        Check(item->position.z == -2, "Wall blocks pickup");
+        wall->position.x = 5;
+        Advance(game,1);
+        Advance(game,1,'E');
+        Check(item->position.z == -2, "Custom pickup binding");
+        Advance(game,1,'F');
+        Check(std::abs(item->position.x-.4f)<.001f, "Pick up at anchor plus offset");
+        camera->rotation.x = 25;
+        const auto grip = glm::mat3(WorldRotation(hand)) * Vec(item->pickable->offset);
+        Advance(game,10,'F');
+        Check(glm::distance(WorldPosition(*item), WorldPosition(*hand) + grip)<.001f, "Holding key keeps item at rotated anchor");
+        Advance(game,1);
+        const float height = item->position.y;
+        Advance(game,10,'G');
+        Check(item->position.y < height-.05f, "Drop restores physics");
+    }
+    scene.DeleteObject(hand->id);
+    Check(!player->player->holdObject, "Clear deleted hold reference");
+}
+
+static void TestPickupReferences()
+{
+    Scene scene;
+    auto* player = scene.CreateObject("Player");
+    player->player.emplace();
+    player->rigidBody.emplace().gravity = false;
+    auto* item = scene.CreateObject("Item");
+    item->position.z = -2;
+    auto* hand = scene.CreateObject("Hand");
+    hand->primitive = Primitive::Empty;
+    hand->parent = player;
+    hand->position = {.4f,.2f,-1};
+    hand->rotation.y = 90;
+    auto& binding = player->pickable.emplace();
+    binding.target = item->id;
+    binding.hand = hand->id;
+    binding.offset.x = .1f;
+    auto play = scene.Clone();
+    auto* held = play.Find(item->id);
+    {
+        Gameplay game(play);
+        Advance(game, 1, 'E');
+        Check(glm::distance(WorldPosition(*held),glm::vec3(.4f,.2f,-1.1f)) < .001f,
+            "External pickup uses assigned hand and local offset without a player default");
+        Check(std::abs(held->rotation.y - 90) < .01f, "Hand rotation controls held item");
+        Advance(game, 1);
+        Advance(game, 1, 'G');
+        play.Find(hand->id)->position.x = 3;
+        Advance(game, 1);
+        Check(std::abs(held->position.x - .4f) < .001f, "Dropped item stops following hand");
+    }
+    player->disabled.set(size_t(Component::Pickable));
+    {
+        Gameplay game(scene);
+        Advance(game, 1, 'E');
+        Check(item->position.z == -2, "Disabled external binding cannot pick up");
+    }
+    scene.DeleteObject(hand->id);
+    Check(binding.hand == 0, "Deleted hand resets to player default");
+    scene.DeleteObject(item->id);
+    Check(binding.target == -1, "Deleted target does not redirect to owner");
+}
+
+static void TestEquipAndRaycast()
+{
+    Scene scene;
+    auto* view = scene.CreateSpecial(ObjectKind::Camera);
+    view->position = {};
+    auto& ray = view->raycast.emplace();
+    auto* hand = scene.CreateObject("Hand");
+    hand->parent = view;
+    hand->position = {.4f, -.2f, -1};
+    hand->primitive = Primitive::Empty;
+    auto* item = scene.CreateObject("Item");
+    item->position.z = -2;
+    item->rigidBody.emplace().gravity = false;
+    item->collider = Collider::Mesh;
+    item->AddPickable();
+    Check(item->collider == Collider::Mesh && !item->rigidBody->gravity, "Keep existing pickup physics");
+    auto& pickup = *item->pickable;
+    pickup.hand = hand->id;
+    pickup.manualEquip = true;
+    pickup.keys = {'F','J','2'};
+    auto* child = scene.CreateObject("Detail");
+    child->parent = item;
+    child->scale = {.5f,.5f,.5f};
+    auto* wall = scene.CreateObject("Invisible wall");
+    wall->primitive = Primitive::Empty;
+    wall->position = {2,0,-1};
+    wall->collider = Collider::Box;
+    auto* probe = scene.CreateObject("Probe");
+    probe->position.x = 2;
+    probe->primitive = Primitive::Empty;
+    Gameplay game(scene);
+    ray.origin = probe->id;
+    auto hit = game.Raycast(*view);
+    Check(hit && hit->object == wall && !hit->pickupTarget, "Custom ray origin can query non-pickable colliders");
+    Advance(game,1,'F');
+    Check(!item->stowed, "Non-pickable collider blocks pickup");
+    Advance(game,1);
+    ray.origin = 0;
+    ray.distance = 1;
+    Check(!game.Raycast(*view), "Ray distance limits pickup");
+    ray.distance = 4;
+    ray.includeMeshes = false;
+    hit = game.Raycast(*view);
+    Check(hit && hit->object == item && hit->pickupTarget == item &&
+          std::abs(hit->distance-1.5f)<.05f && std::abs(hit->point.z+1.5f)<.05f, "Ray hit details");
+    view->disabled.set(size_t(Component::Raycast));
+    Check(!game.Raycast(*view), "Disabled raycast");
+    view->disabled.reset(size_t(Component::Raycast));
+    Advance(game,1,'F');
+    Check(!item->VisibleMesh() && !child->CastsShadows() && !game.Raycast(*view), "Stow entire item on pickup");
+    hand->position.x = .7f;
+    Advance(game,2);
+    Check(std::abs(item->position.x-.7f)<.001f, "Hidden item follows hand");
+    Advance(game,4,'2');
+    Check(item->VisibleMesh() && child->VisibleMesh(), "Equip once per key press");
+    Advance(game,1);
+    Advance(game,1,'2');
+    Check(item->stowed, "Hide equipped item");
+    Advance(game,1,'G');
+    Check(item->stowed, "Respect rebound drop key");
+    Advance(game,1,'J');
+    hand->position.x = 2;
+    Advance(game,2);
+    Check(item->VisibleMesh() && child->VisibleMesh() && std::abs(item->position.x-.7f)<.001f,
+          "Dropping hidden item restores visibility and detaches");
+}
+
+static void TestMeshRenderer()
+{
+    Scene scene;
+    auto* cube = scene.CreateObject("Cube");
+    Check(cube->VisibleMesh() && cube->CastsShadows(), "Default mesh renderer");
+    cube->meshRenderer->shadows = ShadowMode::Only;
+    Check(!cube->VisibleMesh() && cube->CastsShadows(), "Shadows only");
+    cube->meshRenderer->shadows = ShadowMode::Off;
+    Check(cube->VisibleMesh() && !cube->CastsShadows(), "Shadow off");
+    cube->meshRenderer->opacity = 0;
+    Check(!cube->VisibleMesh(), "Zero opacity");
+    cube->meshRenderer->opacity = .5f;
+    cube->meshRenderer->shadows = ShadowMode::On;
+    cube->disabled.set(size_t(Component::MeshRenderer));
+    Check(!cube->VisibleMesh() && !cube->CastsShadows(), "Renderer disabled");
+    scene.RemoveComponent(*cube, Component::MeshRenderer);
+    Check(!cube->VisibleMesh() && !cube->meshRenderer, "Renderer removed");
+}
+
+static void TestSceneHistory()
+{
+    Scene scene;
+    SceneHistory history;
+    Hierarchy hierarchy;
+    auto* parent = scene.CreateObject("Parent");
+    auto* child = scene.CreateSpecial(ObjectKind::Camera, parent);
+    const int rootId = parent->id, cameraId = child->id;
+    auto& animator = parent->animator.emplace();
+    animator.controller = std::make_shared<std::filesystem::path>("Test.mestcontroller");
+    animator.speed = .75f;
+    animator.clips.emplace_back(AnimationClip{});
+    animator.clips[0].file = std::make_shared<std::filesystem::path>("Walk.mestanim");
+    parent->raycast.emplace().origin = cameraId;
+    hierarchy.Select(parent);
+    hierarchy.Select(child, true);
+    history.Commit(scene,hierarchy);
+    const auto pose = TransformKey::Read(*child);
+    child->position.z = 42;
+    history.Commit(scene,hierarchy,cameraId,&pose);
+    Check(!history.CanUndo(), "Preview poses do not create undo steps");
+    pose.Apply(*child);
+    animator.clips[0].name = "Walk";
+    history.ControllerSaved(animator);
+    animator.clips[0].keys[9] = pose;
+    history.ClipSaved(animator.clips[0]);
+    parent->name = "Renamed";
+    parent->position.x = 5;
+    parent->AddPickable();
+    history.Commit(scene,hierarchy);
+    hierarchy.Select(nullptr);
+    scene.DeleteObject(cameraId);
+    history.Commit(scene,hierarchy);
+    Check(history.Step(scene,hierarchy,false), "Undo delete");
+    Check(scene.Find(cameraId)->parent == scene.Find(rootId) && scene.mainCamera == cameraId &&
+        scene.Find(rootId)->raycast->origin == cameraId && hierarchy.selected.size() == 2 &&
+        hierarchy.active == scene.Find(cameraId), "Undo restores references, selection and main camera");
+    Check(history.Step(scene,hierarchy,false) && !scene.Find(rootId)->pickable &&
+        scene.Find(rootId)->name == "Parent" && scene.Find(rootId)->position.x == 0, "Undo component and transform");
+    const auto& restored = *scene.Find(rootId)->animator;
+    Check(restored.speed == .75f && restored.clips[0].name == "Walk" && restored.clips[0].keys.count(9),
+          "Scene undo preserves saved graph and clip edits");
+    Check(history.Step(scene,hierarchy,true) && scene.Find(rootId)->pickable &&
+        scene.Find(rootId)->position.x == 5, "Redo component and transform");
+    history.Commit(scene,hierarchy);
+    Check(history.CanRedo(), "Unchanged scene retains redo");
+    scene.Find(rootId)->pickable->manualEquip = true;
+    history.Commit(scene,hierarchy);
+    Check(!history.CanRedo(), "Editing after undo starts a branch");
+    for (int i = 1; i <= 60; ++i)
+    {
+        scene.Find(rootId)->position.z = float(i);
+        history.Commit(scene,hierarchy);
+    }
+    int count = 0;
+    while (history.Step(scene,hierarchy,false)) ++count;
+    Check(count == 50 && scene.Find(rootId)->position.z == 10, "Bounded scene history");
+}
+
+static void TestScripts()
+{
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("mest script test " +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Check(fs::create_directory(root), "Create script fixture");
+    auto file = std::make_shared<fs::path>(root / "Spin object.cpp");
+    std::ofstream(*file) << R"cpp(#include <Script.h>
+class Spin : public Script
+{
+    int frames = 0;
+    GameObject* ignored = nullptr;
+public:
+    using Script::Script;
+    // GameObject comment;
+    public GameObject cube;
+    Transform position;
+    Image picture;
+    Text label;
+    Transform* pointer = nullptr;
+    /* Text unused; */
+    void Start() override
+    {
+        gameObject.transform.position.y += 1;
+        if (label) label.text = "Ready";
+        if (picture) picture.visible = false;
+    }
+    void Update() override
+    {
+        GameObject* local = Find("Other");
+        transform.Rotate({0, ++frames * deltaTime, 0});
+        if (cube && local && cube.id == local->id && GetKey('W')) cube.transform.position.x += 2;
+        if (position) position.scale.z += 1;
+        if (pointer) pointer->position.z += 2;
+        if (picture) picture.color[3] = .25f;
+        if (label) label.fontSize = 42;
+    }
+};
+SCRIPT(Spin)
+)cpp";
+    Scene editor;
+    auto* a = editor.CreateObject("First");
+    auto* b = editor.CreateObject("Other");
+    auto* text = editor.CreateSpecial(ObjectKind::Text);
+    auto* image = editor.CreateSpecial(ObjectKind::Image);
+    auto fields = ReadScript(*file).fields;
+    Check(fields == std::vector<ScriptField>{{ScriptType::GameObject,"cube"},{ScriptType::Transform,"position"},
+        {ScriptType::Image,"picture"},{ScriptType::Text,"label"},{ScriptType::Transform,"pointer"}},
+        "Discover only public script fields");
+    Check(!AcceptsScriptField(ScriptType::Image,*b) && !AcceptsScriptField(ScriptType::Text,*image) &&
+        AcceptsScriptField(ScriptType::Text,*text) && AcceptsScriptField(ScriptType::GameObject,*image),
+        "Typed script fields");
+    a->AddScript(file);
+    auto& refs = a->scripts.front().references;
+    refs[fields[0]] = refs[fields[1]] = refs[fields[4]] = b->id;
+    refs[fields[2]] = image->id;
+    refs[fields[3]] = text->id;
+    b->AddScript(file);
+    b->scripts.front().references[fields[2]] = text->id;
+    b->scripts.push_back({std::make_shared<fs::path>(root / "missing.cpp"),{},false});
+    auto files = ScriptRuntime::Collect(editor);
+    Check(files.size() == 1, "Only unique enabled scripts compile");
+    {
+        Scene world = editor.Clone();
+        ScriptRuntime runtime(files, root);
+        runtime.Start(world);
+        auto* first = world.Find(a->id);
+        auto* other = world.Find(b->id);
+        Check(first->position.y == 1 && other->position.y == 1, "Start per attachment");
+        Check(runtime.Update(.5f, [](int key){ return key == 'W'; }), "Script dirties scene");
+        runtime.Update(.5f, [](int){ return false; });
+        Check(first->position.y == 1 && first->rotation.y == 1.5f && other->rotation.y == 1.5f,
+              "Independent instances and frame timing");
+        Check(other->position.x == 2 && other->scale.z == 3, "Script object and transform references");
+        auto& picture = *world.Find(image->id)->ui;
+        auto& label = *world.Find(text->id)->ui;
+        Check(!picture.visible && picture.color[3] == .25f && label.text == "Ready" && label.fontSize == 42 &&
+              label.visible && other->position.z == 4, "Typed script UI fields and Transform pointer");
+        Check(a->position.y == 0 && b->scale.z == 1 && image->ui->visible && text->ui->text != "Ready",
+              "Scripts are isolated to Play");
+    }
+    editor.DeleteObject(b->id);
+    Check(refs.size() == 2, "Clear typed script references");
+    editor.RemoveComponent(*image,Component::UI);
+    Check(refs.size() == 1 && refs.count(fields[3]), "Clear removed UI component references");
+    std::ofstream(*file) << "invalid C++";
+    bool failed = false;
+    try { ScriptRuntime bad(files,root); }
+    catch (const std::runtime_error& e) { failed = std::string(e.what()).find("Spin object.cpp") != std::string::npos; }
+    Check(failed, "Compilation errors report the script name");
+    fs::remove(*file);
+    fs::remove(root);
+}
+
 int main()
 {
+    TestScripts();
+    TestSceneHistory();
+    TestPickup();
+    TestPickupReferences();
+    TestEquipAndRaycast();
+    TestMeshRenderer();
+    TestAnimation();
     TestTextureCoordinates();
     TestMaterial();
     TestComponentState();

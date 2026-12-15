@@ -141,6 +141,7 @@ GameObject* Scene::CreateSpecial(ObjectKind kind, GameObject* context)
     auto* object = CreateObject(count ? std::string(label) + " " + std::to_string(count + 1) : label);
     object->kind = kind;
     object->primitive = Primitive::Empty;
+    object->meshRenderer.reset();
     object->parent = parent;
     if (kind == ObjectKind::Camera)
     {
@@ -218,6 +219,17 @@ bool Scene::SetParent(GameObject& object, GameObject* parent, bool keepWorld)
 
 void Scene::RemoveComponent(GameObject& object, Component type)
 {
+    if (type == Component::Transform || type == Component::UI)
+        for (auto& owner : objects)
+            for (auto& script : owner->scripts)
+                for (auto it = script.references.begin(); it != script.references.end(); )
+                {
+                    const auto field = it->first.type;
+                    if (it->second == object.id && (type == Component::Transform ? field == ScriptType::Transform :
+                        field == ScriptType::Text || field == ScriptType::Image))
+                        it = script.references.erase(it);
+                    else ++it;
+                }
     object.disabled.reset(static_cast<size_t>(type));
     switch (type)
     {
@@ -242,6 +254,11 @@ void Scene::RemoveComponent(GameObject& object, Component type)
         object.capsuleHeight = 2;
         object.capsuleRadius = 0.5f;
         break;
+    case Component::MeshRenderer: object.meshRenderer.reset(); break;
+    case Component::Script: object.scripts.clear(); break;
+    case Component::Raycast: object.raycast.reset(); break;
+    case Component::Pickable: object.pickable.reset(); break;
+    case Component::Animator: object.animator.reset(); break;
     case Component::Material: object.material.reset(); break;
     case Component::RigidBody: object.rigidBody.reset(); break;
     case Component::Player: object.player.reset(); break;
@@ -289,6 +306,20 @@ bool Scene::DeleteObject(int id)
             {
                 if (child->parent == it->get() && !SetParent(*child, (*it)->parent))
                     child->parent = (*it)->parent;
+                if (child->raycast && child->raycast->origin == id)
+                    child->raycast->origin = 0;
+                for (auto& script : child->scripts)
+                    for (auto it = script.references.begin(); it != script.references.end(); )
+                        if (it->second == id) it = script.references.erase(it);
+                        else ++it;
+                if (child->pickable)
+                {
+                    // A deleted target must not silently make its owner pickable.
+                    if (child->pickable->target == id) child->pickable->target = -1;
+                    if (child->pickable->hand == id) child->pickable->hand = 0;
+                }
+                if (child->player && child->player->holdObject == id)
+                    child->player->holdObject = 0;
                 if (child->look)
                 {
                     if (child->look->body == id) child->look->body = 0;

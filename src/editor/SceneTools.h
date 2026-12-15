@@ -1,7 +1,7 @@
 #pragma once
 
 #include "TransformGizmo.h"
-#include <imgui.h>
+#include "EditorTheme.h"
 
 inline void DrawToolIcon(ImDrawList& draw, ImVec2 center, TransformTool tool, ImU32 color)
 {
@@ -67,18 +67,34 @@ inline void DrawSceneTools(TransformGizmo& gizmo)
     for (const auto& button : buttons)
     {
         const bool active = gizmo.GetTool() == button.tool;
-        if (active)
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 100, 169, 255));
+        ImGui::PushStyleColor(ImGuiCol_Button, active ? EditorTheme::Selection : EditorTheme::Clear);
         if (ImGui::Button(button.label, {34, 32}))
             gizmo.SetTool(button.tool);
-        if (active)
-            ImGui::PopStyleColor();
+        ImGui::PopStyleColor();
         const ImVec2 start = ImGui::GetItemRectMin();
         DrawToolIcon(*ImGui::GetWindowDrawList(), {start.x + 17, start.y + 16}, button.tool,
-            active ? IM_COL32_WHITE : IM_COL32(198, 211, 230, 255));
+            active ? IM_COL32_WHITE : EditorTheme::Icon);
         ImGui::SetItemTooltip("%s", button.hint);
-        ImGui::SameLine(0, 4);
+        if (button.tool != TransformTool::Scale)
+            ImGui::SameLine(0, 4);
     }
+}
+
+inline bool DrawViewportTabs(bool ui)
+{
+    ImGui::SetCursorPosX((ImGui::GetWindowWidth() - 150) * .5f);
+    bool result = ui;
+    for (bool tab : {false, true})
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, tab == ui ? EditorTheme::Header : EditorTheme::Clear);
+        ImGui::PushStyleColor(ImGuiCol_Text, tab == ui ? EditorTheme::Text : EditorTheme::Muted);
+        if (ImGui::Button(tab ? "UI Editor" : "Scene", {tab ? 86.f : 60.f, 32}))
+            result = tab;
+        if (tab == ui) EditorTheme::UnderlineTab();
+        ImGui::PopStyleColor(2);
+        if (!tab) ImGui::SameLine(0,4);
+    }
+    return result;
 }
 
 struct SceneDisplay
@@ -95,11 +111,9 @@ inline bool DrawSceneDisplay(SceneDisplay& display, int& quality)
     auto& draw = *ImGui::GetWindowDrawList();
     const auto button = [](const char* id, const char* hint, bool active, bool& clicked)
     {
-        if (active)
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 100, 169, 255));
+        ImGui::PushStyleColor(ImGuiCol_Button, active ? EditorTheme::Header : EditorTheme::Clear);
         clicked = ImGui::Button(id, {width,32});
-        if (active)
-            ImGui::PopStyleColor();
+        ImGui::PopStyleColor();
         const auto start = ImGui::GetItemRectMin();
         ImGui::SetItemTooltip("%s", hint);
         return ImVec2(start.x + width/2, start.y + 16);
@@ -109,7 +123,7 @@ inline bool DrawSceneDisplay(SceneDisplay& display, int& quality)
     bool dirty = clicked;
     if (clicked)
         display.allColliders = !display.allColliders;
-    const auto green = IM_COL32(92,242,166,255);
+    const auto green = ImGui::GetColorU32(display.allColliders ? EditorTheme::Accent : EditorTheme::Icon);
     draw.AddRect({capsule.x-7,capsule.y-9},{capsule.x+7,capsule.y+9},green,7,1.5f);
     draw.AddEllipse(capsule,{7,2.5f},green,0,16,1.4f);
 
@@ -120,8 +134,8 @@ inline bool DrawSceneDisplay(SceneDisplay& display, int& quality)
         display.shadows = !display.shadows;
         dirty = true;
     }
-    const auto white = IM_COL32(223,233,248,255);
-    draw.AddEllipseFilled({shadow.x+3,shadow.y+6},{8,3},IM_COL32(11,18,31,210),0,20);
+    const auto white = ImGui::GetColorU32(EditorTheme::Icon);
+    draw.AddEllipseFilled({shadow.x+3,shadow.y+6},{8,3},EditorTheme::Divider,0,20);
     draw.AddCircleFilled({shadow.x-2,shadow.y-2},6.5f,white,24);
     draw.AddCircleFilled({shadow.x-4,shadow.y-4},2,IM_COL32_WHITE,12);
 
@@ -141,7 +155,7 @@ inline bool DrawSceneDisplay(SceneDisplay& display, int& quality)
     {
         const float x = bars.x - 8 + i * 6;
         draw.AddRectFilled({x,bars.y+1-i*5}, {x+4,bars.y+7},
-            i <= quality ? white : IM_COL32(74,88,111,255),1);
+            i <= quality ? white : EditorTheme::Hover,1);
     }
     if (clicked)
         ImGui::OpenPopup("Viewport quality");

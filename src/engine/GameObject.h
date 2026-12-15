@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include "Animation.h"
 #include <string>
 #include <array>
 #include <bitset>
@@ -13,13 +14,6 @@ struct Model;
 enum class Primitive { Cube, Sphere, Capsule, Cylinder, Plane, Cone, Count, Empty, Model };
 inline constexpr std::array<const char*, static_cast<size_t>(Primitive::Count)> primitiveNames{
     "Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Cone"
-};
-
-struct Vector3
-{
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
 };
 
 enum class ObjectKind { Spatial, Camera, Directional, Point, Spot, Area, Canvas, Panel, Text, Image, Button };
@@ -39,14 +33,49 @@ struct LightSettings
     float size[2]{3, 2};
 };
 
-enum class Component { Transform, Camera, Light, Collider, RigidBody, Player, Look, UI, Material, Count };
+enum class Component { Transform, Camera, Light, Collider, RigidBody, Player, Look, UI, Material, Animator, MeshRenderer, Pickable, Raycast, Script, Count };
+
+enum class ScriptType { GameObject, Transform, Image, Text };
+
+struct ScriptField
+{
+    ScriptType type;
+    std::string name;
+    bool operator<(const ScriptField& other) const
+    {
+        return type == other.type ? name < other.name : type < other.type;
+    }
+    bool operator==(const ScriptField& other) const { return type == other.type && name == other.name; }
+};
+
+struct ScriptComponent
+{
+    std::shared_ptr<std::filesystem::path> file;
+    std::map<ScriptField, int> references;
+    bool enabled = true;
+
+    bool operator==(const ScriptComponent& other) const
+    {
+        return file == other.file && references == other.references && enabled == other.enabled;
+    }
+};
 enum class Collider { None, Box, Mesh, Capsule };
+
+enum class ShadowMode { On, Off, Only };
+
+struct MeshRenderer
+{
+    ShadowMode shadows = ShadowMode::On;
+    float opacity = 1;
+    bool cullBackFaces = false;
+};
 
 struct ImageTexture;
 struct Material
 {
     float color[3]{0.68f, 0.73f, 0.81f};
     std::shared_ptr<ImageTexture> texture;
+    float tiling[2]{1,1};
     float metallic = 0;
     float smoothness = 0.45f;
     bool castShadows = true;
@@ -60,9 +89,28 @@ struct RigidBody
     bool lockRotation = false;
 };
 
+struct PickableObject
+{
+    int target = 0; // Zero uses the component owner.
+    int hand = 0;   // Zero uses the player's hold transform.
+    Vector3 offset;
+    bool manualEquip = false;
+    enum Action { Pickup, Drop, Equip };
+    std::array<int, 3> keys{'E', 'G', '1'};
+};
+
+struct RaycastSettings
+{
+    int origin = 0;
+    float distance = 3;
+    bool includeMeshes = true;
+};
+
 struct PlayerController
 {
     float speed = 5;
+    int holdObject = 0;
+    float reach = 3;
     std::array<int, 4> keys{'W', 'S', 'A', 'D'};
 };
 
@@ -83,6 +131,7 @@ struct UISettings
     float fontSize = 26;
     std::string text;
     std::shared_ptr<ImageTexture> image;
+    float tiling[2]{1,1};
     int toggleTarget = 0;
     bool visible = true;
 };
@@ -110,7 +159,31 @@ public:
     float fieldOfView = 60;
     float viewDistance = 1000;
     Collider collider = Collider::None;
+    std::optional<Animator> animator;
     std::optional<Material> material;
+    std::optional<MeshRenderer> meshRenderer{MeshRenderer{}};
+    std::optional<PickableObject> pickable;
+    std::optional<RaycastSettings> raycast;
+    bool stowed = false; // Runtime only, also hides child meshes and their shadows.
+    void EnsurePickupPhysics()
+    {
+        if (player || ui || HasCamera()) return;
+        if (!rigidBody) rigidBody.emplace();
+        if (collider == Collider::None) collider = Collider::Box;
+    }
+    void AddPickable()
+    {
+        if (!pickable) pickable.emplace();
+        EnsurePickupPhysics();
+    }
+    bool RendersMesh() const
+    {
+        return !stowed && primitive != Primitive::Empty && meshRenderer && Enabled(Component::MeshRenderer);
+    }
+    bool VisibleMesh() const
+    {
+        return RendersMesh() && meshRenderer->shadows != ShadowMode::Only && meshRenderer->opacity > 0;
+    }
     const Material* ActiveMaterial() const
     {
         return material && Enabled(Component::Material) ? &*material : nullptr;
@@ -118,7 +191,8 @@ public:
     bool CastsShadows() const
     {
         const auto* surface = ActiveMaterial();
-        return primitive != Primitive::Empty && (!surface || surface->castShadows);
+        return RendersMesh() && (meshRenderer->shadows == ShadowMode::Only ||
+            (meshRenderer->shadows == ShadowMode::On && meshRenderer->opacity > 0 && (!surface || surface->castShadows)));
     }
     std::optional<RigidBody> rigidBody;
     std::optional<PlayerController> player;
@@ -138,6 +212,16 @@ public:
 
     std::shared_ptr<Model> model;
     std::shared_ptr<std::filesystem::path> asset;
+    std::vector<ScriptComponent> scripts;
+
+    bool AddScript(std::shared_ptr<std::filesystem::path> file)
+    {
+        if (!file) return false;
+        for (const auto& script : scripts)
+            if (*script.file == *file) return false;
+        scripts.push_back({std::move(file)});
+        return true;
+    }
     GameObject* parent = nullptr;
 
     bool HasAncestor(const GameObject* ancestor) const

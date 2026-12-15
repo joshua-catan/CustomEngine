@@ -1,7 +1,7 @@
 #pragma once
 
 #include "engine/GameObject.h"
-#include <imgui.h>
+#include "EditorTheme.h"
 
 namespace ObjectIcons
 {
@@ -13,7 +13,7 @@ inline ImU32 Color(ObjectKind kind)
         return IM_COL32(255, 208, 100, 255);
     if (kind >= ObjectKind::Canvas)
         return IM_COL32(110, 226, 191, 255);
-    return IM_COL32(169, 193, 232, 255);
+    return EditorTheme::Icon;
 }
 
 // Coordinates are in a 16-unit square, with the origin at its center.
@@ -154,12 +154,18 @@ inline void Draw(ImDrawList& draw, ImVec2 center, float size, ObjectKind kind, P
     }
 }
 
+inline std::string MenuLabel(const char* label)
+{
+    const float space = ImGui::CalcTextSize(" ").x;
+    const int count = space > 0 ? int(21.f / space) + 1 : 6;
+    return std::string(count, ' ') + label;
+}
+
 inline bool MenuItem(const char* label, ObjectKind kind, Primitive primitive = Primitive::Empty)
 {
     const auto start = ImGui::GetCursorScreenPos();
     const float height = ImGui::GetTextLineHeight();
-    // Reserve the first three character cells for the icon inside the clickable row.
-    const std::string padded = std::string("   ") + label;
+    const auto padded = MenuLabel(label);
     const bool clicked = ImGui::MenuItem(padded.c_str());
     Draw(*ImGui::GetWindowDrawList(), {start.x + height / 2, start.y + height / 2}, height, kind, primitive);
     return clicked;

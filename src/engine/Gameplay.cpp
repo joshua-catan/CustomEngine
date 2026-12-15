@@ -7,6 +7,7 @@
 #include <BulletCollision/Gimpact/btGImpactShape.h>
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace
 {
@@ -33,6 +34,7 @@ struct Body
     std::unique_ptr<btCollisionShape> shape;
     std::unique_ptr<btRigidBody> rigid;
     int depth = 0;
+    bool suspended = false;
 
     void BuildShape(bool dynamic)
     {
@@ -103,10 +105,24 @@ struct Gameplay::Simulation
     btDiscreteDynamicsWorld world{&dispatcher, &broadphase, &solver, &config};
     std::vector<Body> bodies;
     std::vector<Look> looks;
+    std::vector<std::pair<GameObject*, AnimationPlayer>> animations;
+    struct Carrier
+    {
+        GameObject* player;
+        GameObject* view;
+        GameObject* item = nullptr;
+        GameObject* anchor = nullptr;
+        const PickableObject* settings = nullptr;
+    };
+    struct KeyState { bool down = false, pressed = false, pickup = false; };
+    std::unordered_map<int, KeyState> keys;
+    std::vector<Carrier> carriers;
+    std::unordered_map<int, const PickableObject*> pickups;
+    Scene& scene;
     float elapsed = 0;
     bool hasDynamics = false;
 
-    Simulation()
+    explicit Simulation(Scene& source) : scene(source)
     {
         world.setGravity({0,-9.81f,0});
         btGImpactCollisionAlgorithm::registerAlgorithm(&dispatcher);
@@ -115,7 +131,8 @@ struct Gameplay::Simulation
     ~Simulation()
     {
         for (auto& body : bodies)
-            world.removeRigidBody(body.rigid.get());
+            if (!body.suspended)
+                world.removeRigidBody(body.rigid.get());
     }
 
     void AddBody(GameObject& object)
@@ -132,6 +149,7 @@ struct Gameplay::Simulation
             entry.shape->calculateLocalInertia(mass, inertia);
         auto& rigid = entry.rigid;
         rigid = std::make_unique<btRigidBody>(mass, nullptr, entry.shape.get(), inertia);
+        rigid->setUserPointer(&object);
         rigid->setWorldTransform(Pose(object));
         if (object.PlayerActive())
         {
@@ -150,6 +168,192 @@ struct Gameplay::Simulation
         if (settings && !settings->gravity)
             rigid->setGravity({0,0,0});
         hasDynamics |= mass > 0;
+    }
+
+    bool Carried(const GameObject& object) const
+    {
+        for (const auto& carrier : carriers)
+            if (carrier.item && (&object == carrier.item || object.HasAncestor(carrier.item)))
+                return true;
+        return false;
+    }
+
+    std::optional<RaycastHit> Cast(const GameObject& source, const GameObject* player,
+                                   const GameObject& defaultOrigin, float reach) const
+    {
+        const auto* ray = source.raycast ? &*source.raycast : nullptr;
+        if (ray && !source.Enabled(Component::Raycast)) return {};
+        const auto* from = ray && ray->origin ? scene.Find(ray->origin) : &defaultOrigin;
+        if (!from || !from->HasTransform()) return {};
+        const auto origin = WorldPosition(*from);
+        const auto direction = -glm::vec3(WorldRotation(from)[2]);
+        float distance = ray ? ray->distance : reach;
+        if (distance <= 0) return {};
+
+        struct Query : btCollisionWorld::ClosestRayResultCallback
+        {
+            using ClosestRayResultCallback::ClosestRayResultCallback;
+            const GameObject* root = nullptr;
+            const GameObject* emitter = nullptr;
+            bool Ignore(const GameObject* node) const
+            {
+                return node == root || node == emitter || node->HasAncestor(root) || node->HasAncestor(emitter);
+            }
+            bool needsCollision(btBroadphaseProxy* proxy) const override
+            {
+                const auto* body = static_cast<const btCollisionObject*>(proxy->m_clientObject);
+                return !Ignore(static_cast<GameObject*>(body->getUserPointer())) &&
+                    ClosestRayResultCallback::needsCollision(proxy);
+            }
+        };
+        const auto a = PhysicsVector(origin), b = PhysicsVector(origin + direction * distance);
+        Query query(a,b);
+        query.root = player ? player : &source;
+        query.emitter = from;
+        world.rayTest(a,b,query);
+        GameObject* hit = nullptr;
+        if (query.hasHit())
+        {
+            hit = static_cast<GameObject*>(query.m_collisionObject->getUserPointer());
+            distance *= query.m_closestHitFraction;
+        }
+        // Optional fallback for visible geometry without a physics shape.
+        if (!ray || ray->includeMeshes)
+        {
+            for (const auto& node : scene.GetObjects())
+            {
+                if (!node->VisibleMesh() || node->ActiveCollider() != Collider::None ||
+                    query.Ignore(node.get()) || Carried(*node))
+                    continue;
+                const auto matrix = WorldMatrix(node.get());
+                if (glm::determinant(glm::mat3(matrix)) == 0) continue;
+                const auto inverse = glm::inverse(matrix);
+                if (ObjectMesh(*node).Intersect(glm::vec3(inverse * glm::vec4(origin, 1)),
+                    glm::mat3(inverse) * direction, glm::vec3(1), distance))
+                    hit = node.get();
+            }
+        }
+        if (!hit) return {};
+        auto* target = hit;
+        while (target && !pickups.count(target->id))
+            target = target->parent;
+        return RaycastHit{hit, target, origin + direction * distance, distance};
+    }
+
+    GameObject* Aim(Carrier& carrier) const
+    {
+        const auto* player = carrier.player->player ? &*carrier.player->player : nullptr;
+        const auto& source = carrier.player->raycast ? *carrier.player : *carrier.view;
+        const auto hit = Cast(source, carrier.player, *carrier.view, player ? player->reach : 3.f);
+        auto* target = hit ? hit->pickupTarget : nullptr;
+        if (!target || !target->HasTransform() || target->player ||
+            target == carrier.view || carrier.view->HasAncestor(target))
+            return nullptr;
+        const auto& pickup = *pickups.at(target->id);
+        if (!keys.at(pickup.keys[PickableObject::Pickup]).pressed) return nullptr;
+        auto* anchor = scene.Find(pickup.hand ? pickup.hand : (player ? player->holdObject : 0));
+        if (!anchor || !anchor->HasTransform() || anchor->ui || anchor == target || anchor->HasAncestor(target))
+            return nullptr;
+        for (const auto& other : carriers)
+            if (other.player->HasAncestor(target) || (other.item && other.item->HasAncestor(target)))
+                return nullptr;
+        carrier.anchor = anchor;
+        carrier.settings = &pickup;
+        return target;
+    }
+
+    void SetHeld(GameObject& item, bool holding)
+    {
+        for (auto& body : bodies)
+        {
+            if (body.object != &item && !body.object->HasAncestor(&item))
+                continue;
+            body.suspended = holding;
+            auto* rigid = body.rigid.get();
+            if (holding)
+                world.removeRigidBody(rigid);
+            else
+            {
+                rigid->setCenterOfMassTransform(Pose(*body.object));
+                rigid->setInterpolationWorldTransform(rigid->getWorldTransform());
+                rigid->setLinearVelocity({0,0,0});
+                rigid->setAngularVelocity({0,0,0});
+                rigid->clearForces();
+                world.addRigidBody(rigid);
+                if (body.object->BodyActive() && !body.object->rigidBody->gravity)
+                    rigid->setGravity({0,0,0});
+                rigid->activate(true);
+            }
+        }
+    }
+
+    void Stow(GameObject& item, bool hidden)
+    {
+        for (const auto& node : scene.GetObjects())
+            if (node.get() == &item || node->HasAncestor(&item))
+                node->stowed = hidden;
+    }
+
+    bool Interact(const std::function<bool(int)>& held)
+    {
+        if (pickups.empty()) return false;
+        bool tryPickup = false;
+        for (auto& [key, state] : keys)
+        {
+            const bool down = held(key);
+            state.pressed = down && !state.down;
+            state.down = down;
+            tryPickup |= state.pickup && state.pressed;
+        }
+        bool changed = false;
+        for (auto& carrier : carriers)
+        {
+            if (carrier.item)
+            {
+                const auto& binding = carrier.settings->keys;
+                if (keys.at(binding[PickableObject::Drop]).pressed)
+                {
+                    Stow(*carrier.item, false);
+                    SetHeld(*carrier.item, false);
+                    carrier.item = nullptr;
+                    changed = true;
+                }
+                else if (carrier.settings->manualEquip && keys.at(binding[PickableObject::Equip]).pressed)
+                {
+                    Stow(*carrier.item, !carrier.item->stowed);
+                    changed = true;
+                }
+            }
+            else if (tryPickup)
+            {
+                if (auto* item = Aim(carrier))
+                {
+                    carrier.item = item;
+                    SetHeld(*item, true);
+                    Stow(*item, carrier.settings->manualEquip);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    bool FollowAnchors()
+    {
+        bool changed = false;
+        for (const auto& carrier : carriers)
+        {
+            if (!carrier.item)
+                continue;
+            auto& item = *carrier.item;
+            const auto offset = glm::mat3(WorldRotation(carrier.anchor)) * Vec(carrier.settings->offset);
+            const auto local = LocalPoint(item.parent, WorldPosition(*carrier.anchor) + offset);
+            const auto rotation = EulerDegrees(glm::transpose(WorldRotation(item.parent)) * WorldRotation(carrier.anchor));
+            changed |= Vec(item.position) != local || Vec(item.rotation) != Vec(rotation);
+            item.position = Components(local);
+            item.rotation = rotation;
+        }
+        return changed;
     }
 
     bool Rotate(glm::vec2 mouse)
@@ -193,12 +397,34 @@ struct Gameplay::Simulation
     }
 };
 
-Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>())
+Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene))
 {
     for (const auto& item : scene.GetObjects())
     {
+        if (item->animator && item->animator->autoPlay && item->Enabled(Component::Animator) &&
+            !item->animator->clips.empty() && !item->BodyActive())
+        {
+            AnimationPlayer player;
+            player.state = item->animator->entry;
+            player.Advance(*item, 0);
+            simulation->animations.emplace_back(item.get(), player);
+        }
         if (item->ActiveCollider() != Collider::None || item->BodyActive())
             simulation->AddBody(*item);
+        if (item->pickable && item->Enabled(Component::Pickable))
+        {
+            const auto& pickup = *item->pickable;
+            // Explicit bindings take precedence over a target's own default component.
+            if (pickup.target > 0)
+                simulation->pickups[pickup.target] = &pickup;
+            else if (pickup.target == 0)
+                simulation->pickups.emplace(item->id, &pickup);
+        }
+        if (item->PlayerActive())
+        {
+            auto* camera = scene.Camera();
+            simulation->carriers.push_back({item.get(), camera ? camera : item.get()});
+        }
         if (item->look && item->Enabled(Component::Look))
         {
             const auto& settings = *item->look;
@@ -215,6 +441,18 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>())
                 simulation->looks.push_back({view, body, settings});
         }
     }
+    if (simulation->carriers.empty())
+    {
+        auto* camera = scene.Camera();
+        if (camera && camera->raycast && camera->Enabled(Component::Raycast))
+            simulation->carriers.push_back({camera, camera});
+    }
+    for (const auto& [id, pickup] : simulation->pickups)
+    {
+        for (int key : pickup->keys)
+            simulation->keys.try_emplace(key);
+        simulation->keys.at(pickup->keys[PickableObject::Pickup]).pickup = true;
+    }
     // Resolve world-space simulation results back to parents before their children.
     auto& bodies = simulation->bodies;
     std::stable_sort(bodies.begin(), bodies.end(), [](const Body& a, const Body& b){ return a.depth < b.depth; });
@@ -223,17 +461,33 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>())
 Gameplay::~Gameplay() = default;
 bool Gameplay::HasLook() const { return !simulation->looks.empty(); }
 
-bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(int)>& held)
+std::optional<RaycastHit> Gameplay::Raycast(const GameObject& source) const
+{
+    if (!source.raycast) return {};
+    const auto* player = &source;
+    while (player && !player->PlayerActive()) player = player->parent;
+    const auto* camera = source.PlayerActive() ? simulation->scene.Camera() : nullptr;
+    return simulation->Cast(source, player, camera ? *camera : source, source.raycast->distance);
+}
+
+bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(int)>& held, bool movedByScript)
 {
     auto& sim = *simulation;
-    bool changed = sim.Rotate(mouse);
+    bool changed = sim.Rotate(mouse) || movedByScript;
+    bool animated = false;
+    for (auto& [object, player] : sim.animations)
+        if (!sim.Carried(*object))
+            animated |= player.Advance(*object, seconds);
+    changed |= sim.FollowAnchors();
+    changed |= sim.Interact(held);
     if (!sim.hasDynamics)
-        return changed;
+        return sim.FollowAnchors() || changed || animated;
     constexpr float step = 1.f / 60;
     sim.elapsed += std::min(seconds, 0.1f);
     for (auto& body : sim.bodies)
     {
-        if (!body.object->BodyActive() && !body.object->parent && !changed)
+        if (body.suspended) continue;
+        if (!body.object->BodyActive() && !body.object->parent && !changed && !animated)
             continue;
         if (!body.object->BodyActive() || changed)
         {
@@ -242,17 +496,18 @@ bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(i
             sim.world.updateSingleAabb(body.rigid.get());
         }
     }
+    changed |= animated;
     while (sim.elapsed >= step)
     {
         for (auto& body : sim.bodies)
-            if (body.object->PlayerActive())
+            if (!body.suspended && body.object->PlayerActive())
                 sim.Move(body, held);
         sim.world.stepSimulation(step, 0);
         sim.elapsed -= step;
         for (auto& body : sim.bodies)
         {
             auto& object = *body.object;
-            if (!object.BodyActive() || !body.rigid->isActive())
+            if (body.suspended || !object.BodyActive() || !body.rigid->isActive())
                 continue;
             glm::mat4 result(1);
             body.rigid->getWorldTransform().getOpenGLMatrix(glm::value_ptr(result));
@@ -268,5 +523,5 @@ bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(i
             }
         }
     }
-    return changed;
+    return sim.FollowAnchors() || changed;
 }

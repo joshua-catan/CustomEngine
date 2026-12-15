@@ -25,6 +25,7 @@ out vec2 uv;
 out float vShade;
 out vec3 world;
 
+uniform vec2 tiling;
 uniform mat4 uModel;
 uniform mat4 uViewProjection;
 
@@ -34,7 +35,7 @@ void main()
     gl_Position = uViewProjection * vec4(world, 1.0);
     vShade = aPosition.w;
     // WIC supplies rows from the top, while the mesh V axis starts at the bottom.
-    uv = vec2(aUV.x, 1.0 - aUV.y);
+    uv = vec2(aUV.x, 1.0 - aUV.y) * tiling;
 }
 )";
 
@@ -44,6 +45,7 @@ in vec2 uv;
 uniform sampler2D baseMap;
 uniform bool textured;
 uniform vec3 uColor;
+uniform float opacity;
 uniform vec3 eyePosition;
 // A negative smoothness selects the original baked/default shading.
 uniform vec3 surface; // smoothness, metallic, receive shadows
@@ -85,7 +87,7 @@ void main()
     bool material = surface.x >= 0.0;
     if (!material && lightCount == 0)
     {
-        FragColor = vec4(uColor * vShade, 1.0);
+        FragColor = vec4(uColor * vShade, opacity);
         return;
     }
     vec3 normal = normalize(cross(dFdx(world), dFdy(world)));
@@ -162,7 +164,7 @@ void main()
             color += power.rgb * weight * response;
         }
     }
-    FragColor = vec4(color, 1.0);
+    FragColor = vec4(color, opacity);
 }
 )";
 
@@ -247,9 +249,11 @@ bool Renderer::CreateShader()
     glUseProgram(shaderProgram);
     glUniform1i(glGetUniformLocation(shaderProgram, "shadowMap"), 1);
     glUniform1i(glGetUniformLocation(shaderProgram, "baseMap"), 2);
+    tilingLocation = glGetUniformLocation(shaderProgram, "tiling");
     texturedLocation = glGetUniformLocation(shaderProgram, "textured");
     glUseProgram(shadowProgram);
     glUniform1i(glGetUniformLocation(shadowProgram, "baseMap"), 2);
+    shadowTilingLocation = glGetUniformLocation(shadowProgram, "tiling");
     shadowTexturedLocation = glGetUniformLocation(shadowProgram, "textured");
     glUseProgram(0);
     shadowMatrixLocation = glGetUniformLocation(shaderProgram, "shadowMatrix[0]");
@@ -259,6 +263,7 @@ bool Renderer::CreateShader()
     viewProjectionLocation = glGetUniformLocation(shaderProgram, "uViewProjection");
     lightsLocation = glGetUniformLocation(shaderProgram, "lights[0]");
     countLocation = glGetUniformLocation(shaderProgram, "lightCount");
+    opacityLocation = glGetUniformLocation(shaderProgram, "opacity");
     colorLocation = glGetUniformLocation(shaderProgram, "uColor");
     materialLocation = glGetUniformLocation(shaderProgram, "surface");
     eyeLocation = glGetUniformLocation(shaderProgram, "eyePosition");
@@ -377,7 +382,7 @@ static glm::mat4 DirectionalProjection(const Scene& scene, const glm::mat3& rota
     glm::vec3 low(1e30f), high(-1e30f);
     for (const auto& item : scene.GetObjects())
     {
-        if (item->primitive == Primitive::Empty)
+        if (!item->VisibleMesh() && !item->CastsShadows())
             continue;
         const auto transform = view * WorldMatrix(item.get());
         const auto bounds = ObjectMesh(*item).mesh.bounds;
@@ -466,13 +471,15 @@ bool Renderer::UpdateShadows(const Scene& scene, int size, const std::vector<glm
         return false;
     }
     std::vector<glm::mat4> models;
-    std::vector<std::pair<int, unsigned int>> objects;
+    std::vector<ShadowCaster> objects;
     for (const auto& item : scene.GetObjects())
     {
         if (!item->CastsShadows())
             continue;
         models.push_back(WorldMatrix(item.get()));
-        objects.emplace_back(item->id, BaseTexture(*item));
+        const auto* surface = item->ActiveMaterial();
+        objects.emplace_back(item->id, BaseTexture(*item), surface ? surface->tiling[0] : 1.f,
+            surface ? surface->tiling[1] : 1.f, item->primitive, item->model ? item->model->vao : 0);
     }
     if (objects.empty())
         return false;
@@ -530,7 +537,9 @@ bool Renderer::UpdateShadows(const Scene& scene, int size, const std::vector<glm
             const auto& model = models[index];
             if (InShadowView(projections[i] * model, ObjectMesh(*item).mesh.bounds))
             {
-                BindBaseTexture(objects[index].second, shadowTexturedLocation);
+                const auto& [id, texture, x, y, primitive, vao] = objects[index];
+                BindBaseTexture(texture, shadowTexturedLocation);
+                if (texture) glUniform2f(shadowTilingLocation, x, y);
                 DrawMesh(*item, model, shadowModelLocation);
             }
             ++index;
@@ -583,7 +592,7 @@ void Renderer::SetLights(const Scene& scene, int shadowSize)
         glUniform4fv(lightsLocation, count * 5, glm::value_ptr(data.front()));
 }
 
-bool Renderer::BeginScene(int width, int height)
+bool Renderer::BeginScene(int width, int height, glm::vec3 background)
 {
     if (!CreateFramebuffer(width, height))
         return false;
@@ -591,9 +600,11 @@ bool Renderer::BeginScene(int width, int height)
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glViewport(0, 0, width, height);
     glEnable(GL_DEPTH_TEST);
-    glClearColor(0.085f, 0.102f, 0.130f, 1.0f);
+    glClearColor(background.r, background.g, background.b, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glUseProgram(shaderProgram);
+    glUniform1f(opacityLocation, 1);
+    transparent.clear();
     glBindVertexArray(VAO);
     glUniform1i(countLocation, 0);
     glUniform3fv(eyeLocation, 1, glm::value_ptr(eyePosition));
@@ -607,7 +618,7 @@ void Renderer::DrawGrid()
 {
     const glm::mat4 identity(1.0f);
     glUniformMatrix4fv(modelLocation, 1, GL_FALSE, glm::value_ptr(identity));
-    glUniform3f(colorLocation, 0.15f, 0.18f, 0.23f);
+    glUniform3f(colorLocation, .213f, .218f, .223f);
     glDepthMask(GL_FALSE);
     glDrawArrays(GL_LINES, static_cast<int>(GetPrimitiveMeshes().vertices.size()), gridVertexCount);
     glDepthMask(GL_TRUE);
@@ -713,11 +724,42 @@ void Renderer::DrawColliders(const std::vector<GameObject*>& objects)
 
 void Renderer::DrawObject(const GameObject& object, bool selected)
 {
-    if (object.primitive == Primitive::Empty)
+    if (!object.VisibleMesh())
         return;
+    if (object.meshRenderer->opacity < 1)
+    {
+        const float depth = (viewProjection * glm::vec4(WorldPosition(object), 1)).w;
+        transparent.push_back({&object, selected, depth});
+        return;
+    }
+    DrawSurface(object, selected);
+}
+
+void Renderer::DrawTransparent()
+{
+    if (transparent.empty())
+        return;
+    std::sort(transparent.begin(), transparent.end(), [](const auto& a, const auto& b) { return a.depth > b.depth; });
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    for (const auto& item : transparent)
+    {
+        glUniform1f(opacityLocation, item.object->meshRenderer->opacity);
+        DrawSurface(*item.object, item.selected);
+    }
+    glUniform1f(opacityLocation, 1);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    transparent.clear();
+}
+
+void Renderer::DrawSurface(const GameObject& object, bool selected)
+{
     if (const auto* material = object.ActiveMaterial())
     {
         glUniform3fv(colorLocation, 1, material->color);
+        if (material->texture) glUniform2fv(tilingLocation, 1, material->tiling);
         glUniform3f(materialLocation, material->smoothness, material->metallic, material->receiveShadows ? 1.f : 0.f);
     }
     else
@@ -729,7 +771,18 @@ void Renderer::DrawObject(const GameObject& object, bool selected)
             glUniform3f(colorLocation, 0.68f, 0.73f, 0.81f);
     }
     BindBaseTexture(BaseTexture(object), texturedLocation);
-    DrawMesh(object, WorldMatrix(&object), modelLocation);
+    const auto model = WorldMatrix(&object);
+    if (object.meshRenderer->cullBackFaces)
+    {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(glm::determinant(glm::mat3(model)) < 0 ? GL_CW : GL_CCW);
+    }
+    DrawMesh(object, model, modelLocation);
+    if (object.meshRenderer->cullBackFaces)
+    {
+        glFrontFace(GL_CCW);
+        glDisable(GL_CULL_FACE);
+    }
 }
 
 void Renderer::DrawMesh(const GameObject& object, const glm::mat4& model, int location)

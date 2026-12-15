@@ -10,7 +10,10 @@
 #include "editor/CanvasEditor.h"
 #include "editor/GameWindow.h"
 #include "editor/ComponentInspector.h"
+#include "editor/AnimationEditor.h"
 #include "editor/SceneTools.h"
+#include "editor/EditorTheme.h"
+#include "editor/SceneHistory.h"
 #include "editor/ObjectIcons.h"
 #include <objbase.h>
 #include <glm/gtx/euler_angles.hpp>
@@ -19,7 +22,9 @@
 #include "engine/PrimitiveMeshes.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <cstdio>
 #include <limits>
 #include <optional>
@@ -28,7 +33,10 @@ namespace
 {
 Scene scene;
 CanvasEditor canvas;
+SceneHistory history;
+AnimationEditor animation(history);
 GameWindow game;
+Scene pendingPlayScene;
 ProjectPanel project(std::filesystem::u8path(ENGINE_ASSETS_DIR));
 Renderer renderer;
 TransformGizmo gizmo;
@@ -38,6 +46,9 @@ TransformSelection dragSelection;
 SnapMove snapMove;
 ImVec2 sceneMin{}, sceneMax{};
 ImVec2 hierarchyMin{}, hierarchyMax{};
+struct DropRow { int id; ImVec2 min, max; };
+std::vector<DropRow> dropRows;
+bool uiEditor = false;
 bool cameraReframed = false;
 int renameId = 0;
 bool focusName = false;
@@ -98,6 +109,7 @@ void AddEmpty(bool group)
     const auto roots = hierarchy.Roots();
     auto* empty = scene.CreateObject(group ? "Group" : "Empty");
     empty->primitive = Primitive::Empty;
+    empty->meshRenderer.reset();
     if (group && !roots.empty())
     {
         GameObject* parent = roots.front()->parent;
@@ -127,6 +139,7 @@ void RevealActive()
 
 void DuplicateSelected()
 {
+    animation.Restore(scene,sceneDirty);
     // Collect before appending so growing the scene cannot invalidate iteration.
     std::vector<GameObject*> originals;
     std::unordered_set<std::string> names;
@@ -149,6 +162,9 @@ void DuplicateSelected()
         copy->ui = source->ui;
         copy->light = source->light;
         copy->material = source->material;
+        copy->meshRenderer = source->meshRenderer;
+        copy->pickable = source->pickable;
+        copy->raycast = source->raycast;
         copy->disabled = source->disabled;
         copy->transform = source->transform;
         copy->capsuleHeight = source->capsuleHeight;
@@ -160,8 +176,10 @@ void DuplicateSelected()
         copy->rigidBody = source->rigidBody;
         copy->player = source->player;
         copy->look = source->look;
+        copy->animator = source->animator;
         copy->primitive = source->primitive;
         copy->model = source->model;
+        copy->scripts = source->scripts;
         copy->asset = source->asset;
         copy->position = source->position;
         if (!copy->ui && !hierarchy.Covered(source->parent))
@@ -178,21 +196,26 @@ void DuplicateSelected()
         const auto parent = copies.find(source->parent);
         auto* copy = copies.at(source);
         copy->parent = parent == copies.end() ? source->parent : parent->second;
+        const auto remap = [&](int& id) {
+            if (id <= 0) return;
+            const auto target = copies.find(scene.Find(id));
+            if (target != copies.end()) id = target->second->id;
+        };
+        for (auto& script : copy->scripts)
+            for (auto& [field, id] : script.references) remap(id);
+        if (copy->raycast) remap(copy->raycast->origin);
+        if (copy->player) remap(copy->player->holdObject);
+        if (copy->pickable)
+        {
+            remap(copy->pickable->target);
+            remap(copy->pickable->hand);
+        }
         if (copy->look)
         {
-            for (int* id : {&copy->look->view, &copy->look->body})
-            {
-                const auto target = copies.find(scene.Find(*id));
-                if (target != copies.end())
-                    *id = target->second->id;
-            }
+            remap(copy->look->view);
+            remap(copy->look->body);
         }
-        if (copy->ui && copy->ui->toggleTarget)
-        {
-            auto target = copies.find(scene.Find(copy->ui->toggleTarget));
-            if (target != copies.end())
-                copy->ui->toggleTarget = target->second->id;
-        }
+        if (copy->ui) remap(copy->ui->toggleTarget);
     }
     const auto previous = hierarchy.selected;
     GameObject* activeCopy = copies.at(selectedObject);
@@ -220,16 +243,43 @@ bool DrawNameField(GameObject& object, bool focus)
         object.name = buffer;
     if (focus || ImGui::IsItemActive())
         ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-            IM_COL32(107, 180, 255, 255), 4.0f, 2.0f);
+            EditorTheme::Accent, 4.0f, 2.0f);
     return ImGui::IsItemDeactivated();
+}
+
+void CommitSceneEdit()
+{
+    history.Commit(scene, hierarchy, animation.PreviewOwner(), animation.OriginalPose());
+}
+
+void StepHistory(bool redo)
+{
+    if (snapMove.Active() || gizmo.IsDragging() || cameraCaptured) return;
+    CommitSceneEdit();
+    if (redo ? !history.CanRedo() : !history.CanUndo()) return;
+    animation.ResetForHistory(scene, sceneDirty);
+    canvas.CancelPress();
+    dragSelection = {};
+    snapMove = {};
+    renameId = 0;
+    focusName = false;
+    history.Step(scene, hierarchy, redo);
+    revealActive = selectedObject != nullptr;
+    sceneDirty = true;
 }
 
 void HandleObjectShortcuts()
 {
     const auto& io = ImGui::GetIO();
-    if (ComponentInspector::Binding() || !selectedObject || snapMove.Active() || cameraCaptured || gizmo.IsDragging() || io.WantTextInput ||
+    if (project.HasKeyboardFocus() || ComponentInspector::Binding() || snapMove.Active() || cameraCaptured || gizmo.IsDragging() || io.WantTextInput ||
         ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))
         return;
+    if (io.KeyCtrl && !io.KeyAlt && (ImGui::IsKeyPressed(ImGuiKey_Z, false) || ImGui::IsKeyPressed(ImGuiKey_Y, false)))
+    {
+        StepHistory(io.KeyShift || ImGui::IsKeyPressed(ImGuiKey_Y, false));
+        return;
+    }
+    if (!selectedObject || animation.GraphFocused()) return;
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false))
         DuplicateSelected();
     else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false))
@@ -248,11 +298,6 @@ void DrawSelectionMenu()
     if (!selectedObject)
         return;
     ImGui::Separator();
-    if (ImGui::BeginMenu("Add child"))
-    {
-        DrawPrimitiveMenu(selectedObject);
-        ImGui::EndMenu();
-    }
     if (ImGui::MenuItem("Rename active", "F2"))
         BeginRename();
     if (ImGui::MenuItem("Duplicate", "Ctrl+D"))
@@ -315,7 +360,7 @@ GameObject* PickObject(const SceneRay& ray)
     float closestDistance = std::numeric_limits<float>::infinity();
     for (const auto& object : scene.GetObjects())
     {
-        if (object->primitive == Primitive::Empty)
+        if (!object->VisibleMesh())
             continue;
         const auto world = WorldMatrix(object.get());
         if (glm::determinant(glm::mat3(world)) == 0)
@@ -339,38 +384,25 @@ GameObject* PickObject(const SceneRay& ray)
 
 void ApplyEditorStyle()
 {
-    ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.FontSizeBase = 14.0f;
-    ImGui::GetIO().Fonts->AddFontDefaultVector();
-    style.WindowPadding = {12, 12};
-    style.FramePadding = {9, 6};
-    style.ItemSpacing = {8, 9};
-    style.ItemInnerSpacing = {6, 5};
-    style.WindowRounding = 8.0f;
-    style.ChildRounding = 5.0f;
-    style.FrameRounding = 5.0f;
-    style.PopupRounding = 6.0f;
-    style.ScrollbarRounding = 8.0f;
-    style.GrabRounding = 4.0f;
-    style.SelectableTextAlign = {0.0f, 0.5f};
-
-    ImVec4* colors = style.Colors;
-    colors[ImGuiCol_Text] = {0.91f, 0.94f, 0.98f, 1.0f};
-    colors[ImGuiCol_TextDisabled] = {0.62f, 0.68f, 0.76f, 1.0f};
-    colors[ImGuiCol_WindowBg] = {0.094f, 0.114f, 0.15f, 1.0f};
-    colors[ImGuiCol_PopupBg] = {0.11f, 0.14f, 0.19f, 1.0f};
-    colors[ImGuiCol_MenuBarBg] = {0.088f, 0.107f, 0.14f, 1.0f};
-    colors[ImGuiCol_Border] = {0.18f, 0.22f, 0.29f, 1.0f};
-    colors[ImGuiCol_Separator] = colors[ImGuiCol_Border];
-    colors[ImGuiCol_FrameBg] = {0.13f, 0.16f, 0.21f, 1.0f};
-    colors[ImGuiCol_Button] = colors[ImGuiCol_FrameBg];
-    colors[ImGuiCol_FrameBgHovered] = {0.19f, 0.25f, 0.35f, 1.0f};
-    colors[ImGuiCol_ButtonHovered] = colors[ImGuiCol_FrameBgHovered];
-    colors[ImGuiCol_HeaderHovered] = colors[ImGuiCol_FrameBgHovered];
-    colors[ImGuiCol_Header] = {0.19f, 0.29f, 0.46f, 1.0f};
-    colors[ImGuiCol_HeaderActive] = {0.24f, 0.38f, 0.60f, 1.0f};
-    colors[ImGuiCol_ButtonActive] = colors[ImGuiCol_HeaderActive];
+    EditorTheme::Apply();
+    auto& io = ImGui::GetIO();
+    // Keep the original canvas font separate from the Windows editor typeface.
+    io.Fonts->AddFontDefaultVector();
+    wchar_t windows[MAX_PATH]{};
+    const auto length = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (length && length < MAX_PATH)
+    {
+        const auto load = [&](const char* name) -> ImFont* {
+            const auto path = std::filesystem::path(windows) / "Fonts" / name;
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(path, error)) return nullptr;
+            ImFontConfig config;
+            config.RasterizerMultiply = 1.12f;
+            return io.Fonts->AddFontFromFileTTF(path.u8string().c_str(), ImGui::GetStyle().FontSizeBase, &config);
+        };
+        io.FontDefault = load("segoeui.ttf");
+        EditorTheme::headingFont = load("seguisb.ttf");
+    }
 }
 
 Vector3 FreeGridPosition(const glm::vec3& bounds)
@@ -440,9 +472,9 @@ void MatchEditorView(GameObject& camera)
     camera.rotation = EulerDegrees(glm::transpose(WorldRotation(camera.parent)) * transform);
 }
 
-void AddSpecial(ObjectKind kind, GameObject* parent)
+void AddSpecial(ObjectKind kind, GameObject* parent, bool useSelection = true)
 {
-    if (kind > ObjectKind::Canvas && !parent)
+    if (useSelection && kind > ObjectKind::Canvas && !parent)
     {
         parent = selectedObject;
         if (parent && parent->IsWidget() && parent->kind != ObjectKind::Panel)
@@ -472,6 +504,17 @@ void AddSpecial(ObjectKind kind, GameObject* parent)
     RevealActive();
 }
 
+void DrawWidgetMenu(GameObject* parent, bool useSelection = false)
+{
+    for (auto kind : {ObjectKind::Canvas, ObjectKind::Panel, ObjectKind::Text, ObjectKind::Image, ObjectKind::Button})
+        if (ObjectIcons::MenuItem(kindNames[static_cast<int>(kind)], kind))
+        {
+            if (parent && kind > ObjectKind::Canvas && !parent->Canvas())
+                parent = scene.CreateSpecial(ObjectKind::Canvas, parent);
+            AddSpecial(kind, parent, useSelection);
+        }
+}
+
 void DrawSpecialMenu(GameObject* parent)
 {
     if (ObjectIcons::MenuItem("Camera", ObjectKind::Camera))
@@ -485,9 +528,7 @@ void DrawSpecialMenu(GameObject* parent)
     }
     if (ImGui::BeginMenu("UI"))
     {
-        for (auto kind : {ObjectKind::Canvas, ObjectKind::Panel, ObjectKind::Text, ObjectKind::Image, ObjectKind::Button})
-            if (ObjectIcons::MenuItem(kindNames[static_cast<int>(kind)], kind))
-                AddSpecial(kind, parent);
+        DrawWidgetMenu(parent);
         ImGui::EndMenu();
     }
 }
@@ -517,17 +558,15 @@ void DrawPrimitiveMenu(GameObject* parent)
 enum class PlayControl { Scene, Game, Pause };
 
 constexpr float controlWidth = 36;
-constexpr float controlGap = 5;
+constexpr float controlGap = 3;
 constexpr float controlPadding = 5;
 
 bool PlayButton(PlayControl control, const char* id, const char* hint, bool active)
 {
     ImGui::SetCursorPosY(controlPadding);
-    if (active)
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 100, 169, 255));
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? EditorTheme::Selection : EditorTheme::Header);
     const bool clicked = ImGui::Button(id, {controlWidth, ImGui::GetWindowHeight() - 2 * controlPadding});
-    if (active)
-        ImGui::PopStyleColor();
+    ImGui::PopStyleColor();
 
     auto& draw = *ImGui::GetWindowDrawList();
     const auto start = ImGui::GetItemRectMin();
@@ -554,13 +593,13 @@ bool PlayButton(PlayControl control, const char* id, const char* hint, bool acti
 void DrawMenu(GLFWwindow* window)
 {
     const auto padding = ImGui::GetStyle().FramePadding;
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x, padding.y + 8));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padding.x, padding.y + 7));
     const bool visible = ImGui::BeginMainMenuBar();
     ImGui::PopStyleVar();
     if (!visible)
         return;
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("mestEngine");
+    EditorTheme::Heading("mestEngine");
     if (ImGui::BeginMenu("File"))
     {
         if (ImGui::MenuItem("New Empty GameObject"))
@@ -569,31 +608,82 @@ void DrawMenu(GLFWwindow* window)
             glfwSetWindowShouldClose(window, GLFW_TRUE);
         ImGui::EndMenu();
     }
+    if (ImGui::BeginMenu("Edit"))
+    {
+        if (ImGui::MenuItem("Undo", "Ctrl+Z", false, history.CanUndo()))
+            StepHistory(false);
+        if (ImGui::MenuItem("Redo", "Ctrl+Y", false, history.CanRedo()))
+            StepHistory(true);
+        ImGui::EndMenu();
+    }
     if (ImGui::BeginMenu("Object"))
     {
         DrawPrimitiveMenu();
         DrawSelectionMenu();
         ImGui::EndMenu();
     }
+    animation.Menu(selectedObject);
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
         (ImGui::GetWindowWidth() - 3 * controlWidth - 2 * controlGap) * 0.5f));
+    static std::future<std::unique_ptr<ScriptRuntime>> build;
+    static std::string diagnostics;
+    auto launch = [&](const Scene& source, std::unique_ptr<ScriptRuntime> scripts = {}) {
+        if (!game.Play(window, source, cameraPosition, cameraYaw, cameraPitch, std::move(scripts)) && game.error.empty())
+            game.error = "Could not open the game window.";
+    };
+    if (build.valid() && build.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        try { launch(pendingPlayScene, build.get()); }
+        catch (const std::exception& e) { game.error = e.what(); }
+        pendingPlayScene = Scene{};
+    }
+    ImGui::BeginDisabled(build.valid());
     if (PlayButton(PlayControl::Scene, "##Scene", game.Running() ? "Stop and return to Scene" : "Scene", !game.Running()))
         game.Stop(window);
     ImGui::SameLine(0, controlGap);
-    if (PlayButton(PlayControl::Game, "##Game", game.Paused() ? "Resume" : "Play Game", game.Running() && !game.Paused()))
+    if (PlayButton(PlayControl::Game, "##Game", game.Paused() ? "Resume" : "Play Game (runs native C++ scripts, use trusted projects only)", game.Running() && !game.Paused()))
     {
         SetCameraCapture(window, false);
-        if (!game.Play(window, scene, cameraPosition, cameraYaw, cameraPitch))
-            ImGui::OpenPopup("Game unavailable");
+        animation.Restore(scene,sceneDirty);
+        const auto files = ScriptRuntime::Collect(scene);
+        if (game.Running() || files.empty())
+            launch(scene);
+        else
+        {
+            pendingPlayScene = scene.Clone();
+            // Asset references normally follow renames. Freeze their paths for this build.
+            for (auto& object : pendingPlayScene.GetObjects())
+                for (auto& binding : object->scripts)
+                    if (binding.file) binding.file = std::make_shared<std::filesystem::path>(*binding.file);
+            build = std::async(std::launch::async, [files, root = project.Root()] {
+                return std::make_unique<ScriptRuntime>(files, root);
+            });
+        }
     }
     ImGui::SameLine(0, controlGap);
     ImGui::BeginDisabled(!game.Running());
     if (PlayButton(PlayControl::Pause, "##Pause", game.Paused() ? "Resume" : "Pause", game.Paused()))
         game.Pause(!game.Paused());
     ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (build.valid())
+    {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Building scripts...");
+    }
+    if (!game.error.empty())
+    {
+        diagnostics.swap(game.error);
+        game.error.clear();
+        ImGui::OpenPopup("Game unavailable");
+    }
     if (ImGui::BeginPopup("Game unavailable"))
     {
-        ImGui::TextUnformatted("Could not open the game window.");
+        ImGui::TextUnformatted("Play stopped");
+        const auto size = ImGui::GetIO().DisplaySize;
+        ImGui::InputTextMultiline("##diagnostics",diagnostics.data(),diagnostics.size()+1,
+            {std::min(760.f,size.x*.8f),std::min(260.f,size.y*.55f)},ImGuiInputTextFlags_ReadOnly);
+        if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::EndMainMenuBar();
@@ -603,7 +693,7 @@ void BeginPanel(const char* label, const glm::vec2& position, const glm::vec2& s
 {
     ImGui::SetNextWindowPos(ToImVec(position));
     ImGui::SetNextWindowSize(ToImVec(size));
-    ImGui::Begin(label, nullptr, flags | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
+    ImGui::Begin(label, nullptr, flags | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
 }
 
@@ -641,7 +731,7 @@ void AssignImage(const std::filesystem::path& path, GameObject* image, GameObjec
         image = selectedObject;
         image->name = path.stem().u8string();
     }
-    image->asset = project.Reference(path);
+    image->asset = texture->source = project.Reference(path);
     image->ui->image = texture;
     image->ui->size[0] = 200 * std::min(1.0f, texture->aspect);
     image->ui->size[1] = 200 / std::max(1.0f, texture->aspect);
@@ -676,6 +766,7 @@ void FinishPlacement(const std::filesystem::path& path, std::shared_ptr<Model> m
 
     auto* object = scene.CreateObject((model ? path.stem() : path.filename()).u8string());
     object->primitive = model ? Primitive::Model : Primitive::Empty;
+    if (!model) object->meshRenderer.reset();
     object->model = model;
     object->asset = project.Reference(path);
     object->position = position;
@@ -689,9 +780,33 @@ void FinishPlacement(const std::filesystem::path& path, std::shared_ptr<Model> m
 
 void PlaceAsset(const std::filesystem::path& path, GameObject* parent, const SceneRay* ray)
 {
+    if (ProjectPanel::IsScript(path))
+    {
+        auto* target = ray ? PickObject(*ray) : parent;
+        if (target)
+        {
+            sceneDirty |= target->AddScript(project.Reference(path));
+            SelectObject(target);
+            RevealActive();
+        }
+        return;
+    }
     if (IsImageFile(path))
     {
-        AssignImage(path, parent && parent->kind == ObjectKind::Image ? parent : nullptr, parent);
+        auto* target = ray ? PickObject(*ray) : parent;
+        if (target && !target->ui && target->primitive != Primitive::Empty)
+        {
+            if (ComponentInspector::ApplyMaterialImage(*target, project, path))
+            {
+                canvas.imageError.clear();
+                SelectObject(target);
+                RevealActive();
+            }
+            else
+                canvas.imageError = "Materials require a valid PNG or JPEG image.";
+            return;
+        }
+        AssignImage(path, target && target->kind == ObjectKind::Image ? target : nullptr, parent);
         return;
     }
     // A parent may be deleted and the camera may move while the mesh is being decoded.
@@ -705,6 +820,7 @@ void PlaceAsset(const std::filesystem::path& path, GameObject* parent, const Sce
 
 void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
 {
+    dropRows.clear();
     hierarchyMin = ToImVec(position);
     hierarchyMax = ToImVec(position + size);
     BeginPanel("Hierarchy", position, size, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -714,14 +830,20 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
     const bool fitsOnHeader = ImGui::GetContentRegionAvail().x >=
         ImGui::CalcTextSize("Hierarchy").x + style.ItemSpacing.x + buttonWidth;
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Hierarchy");
+    EditorTheme::Heading("Hierarchy");
     if (fitsOnHeader)
     {
         ImGui::SameLine();
         ImGui::SetCursorPosX(ImGui::GetWindowWidth() - style.WindowPadding.x - buttonWidth);
     }
+    // Capture the click target across popup frames independently of selection.
+    static int menuParentId = 0;
+    int clickedRow = 0;
     if (ImGui::Button(addLabel, {fitsOnHeader ? 0.0f : -1.0f, 0.0f}))
+    {
+        menuParentId = 0;
         ImGui::OpenPopup("Add primitive");
+    }
 
     ImGui::Separator();
 
@@ -788,7 +910,7 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
             if (row.hasChildren)
             {
                 const float x = left + arrowWidth * 0.5f;
-                const ImU32 tint = IM_COL32(185, 198, 216, 255);
+                const ImU32 tint = EditorTheme::Muted;
                 if (closed)
                     draw->AddTriangleFilled({x-2,middle-4}, {x+3,middle}, {x-2,middle+4}, tint);
                 else
@@ -806,26 +928,35 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
             }
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
             {
+                clickedRow = object->id;
                 if (!hierarchy.selected.count(object))
                     SelectObject(object);
                 else
                     hierarchy.active = hierarchy.anchor = object;
             }
             const ImVec2 end = ImGui::GetItemRectMax();
+            if (ImGui::IsItemVisible())
+            {
+                const auto lo = draw->GetClipRectMin(), hi = draw->GetClipRectMax();
+                dropRows.push_back({object->id, {std::max(start.x,lo.x),std::max(start.y,lo.y)},
+                    {std::min(end.x,hi.x),std::min(end.y,hi.y)}});
+            }
             draw->PushClipRect(start, end, true);
             const char* label = object->name.empty() ? "Unnamed object" : object->name.c_str();
             const ImU32 color = object->primitive == Primitive::Empty ?
-                IM_COL32(143, 211, 247, 255) : ImGui::GetColorU32(ImGuiCol_Text);
+                EditorTheme::Icon : ImGui::GetColorU32(ImGuiCol_Text);
             draw->AddText({left + labelOffset, start.y + style.FramePadding.y}, color, label);
             draw->PopClipRect();
             if (ImGui::IsItemHovered() && ImGui::CalcTextSize(label).x > end.x - left - labelOffset)
                 ImGui::SetItemTooltip("%s", label);
             if (ImGui::BeginDragDropSource())
             {
-                if (!hierarchy.selected.count(object))
-                    SelectObject(object);
+                // Keep the Inspector on its current target while assigning an object reference.
                 ImGui::SetDragDropPayload("HIERARCHY", &object->id, sizeof(object->id));
-                ImGui::Text("Parent %zu selected", hierarchy.selected.size());
+                if (hierarchy.selected.count(object) && hierarchy.selected.size() > 1)
+                    ImGui::Text("%zu objects", hierarchy.selected.size());
+                else
+                    ImGui::TextUnformatted(object->name.c_str());
                 ImGui::EndDragDropSource();
             }
             if (auto file = project.AcceptSceneDrop(); !file.empty())
@@ -833,12 +964,18 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
                 dropped = file;
                 dropParent = object;
             }
-            if (ImGui::GetDragDropPayload() && !hierarchy.Covered(object) && ImGui::BeginDragDropTarget())
+            if (ImGui::GetDragDropPayload() && ImGui::BeginDragDropTarget())
             {
-                if (ImGui::AcceptDragDropPayload("HIERARCHY"))
+                if (const auto* data = ImGui::AcceptDragDropPayload("HIERARCHY"))
                 {
-                    hierarchy.Reparent(scene, object);
-                    sceneDirty = true;
+                    auto* source = scene.Find(*static_cast<const int*>(data->Data));
+                    if (source && source != object && !object->HasAncestor(source))
+                    {
+                        if (!hierarchy.selected.count(source))
+                            SelectObject(source);
+                        hierarchy.Reparent(scene, object);
+                        sceneDirty = true;
+                    }
                 }
                 ImGui::EndDragDropTarget();
             }
@@ -858,15 +995,24 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
         dropped = std::filesystem::u8path(static_cast<const char*>(payload->Data));
     }
     if (!dropped.empty())
+    {
+        ImGui::SetWindowFocus();
         PlaceAsset(dropped, dropParent, nullptr);
+    }
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+    {
+        menuParentId = clickedRow;
         ImGui::OpenPopup("Add primitive");
+    }
     if (ImGui::BeginPopup("Add primitive"))
     {
-        DrawPrimitiveMenu();
-        DrawSelectionMenu();
+        auto* parent = scene.Find(menuParentId);
+        DrawPrimitiveMenu(parent);
+        if (parent) DrawSelectionMenu();
         ImGui::EndPopup();
+        if (!ImGui::IsPopupOpen("Add primitive"))
+            ImGui::SetWindowFocus();
     }
     ImGui::End();
 }
@@ -904,7 +1050,7 @@ void DrawVectorControl(const char* label, Vector3& value, float resetValue, floa
 
 void DrawSpecialInspector(GameObject& object)
 {
-    if (object.HasCamera() && ComponentInspector::Header(object, scene, Component::Camera, "Camera", sceneDirty))
+    if (ComponentInspector::Section section{object, scene, Component::Camera, "Camera", sceneDirty, object.HasCamera()})
     {
         if (scene.Camera() == &object)
             ImGui::TextDisabled("Active camera");
@@ -927,7 +1073,7 @@ void DrawSpecialInspector(GameObject& object)
             sceneDirty = true;
         }
     }
-    if (object.light && ComponentInspector::Header(object, scene, Component::Light, object.KindName(), sceneDirty))
+    if (ComponentInspector::Section section{object, scene, Component::Light, object.KindName(), sceneDirty, object.light.has_value()})
     {
         auto& light = *object.light;
         bool changed = ImGui::ColorEdit3("Color", light.color, ImGuiColorEditFlags_NoInputs);
@@ -965,7 +1111,12 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 3));
     ComponentInspector::ResetTextureTarget();
     BeginPanel("Inspector", position, size);
-    ImGui::TextUnformatted("Inspector");
+    EditorTheme::Heading("Inspector");
+    if (animation.Recording())
+    {
+        ImGui::SameLine();
+        ImGui::TextColored({1,.39f,.45f,1},"REC");
+    }
     if (!canvas.imageError.empty())
     {
         if (ImGui::SmallButton("x##image"))
@@ -984,7 +1135,13 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
             18, object.kind, object.primitive);
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 24);
         DrawNameField(*selectedObject, false);
-        if (object.asset)
+        if (const auto* payload = ImGui::GetDragDropPayload(); payload && payload->IsDataType("ASSET_FILE") &&
+            ProjectPanel::IsScript(std::filesystem::u8path(static_cast<const char*>(payload->Data))))
+        {
+            if (auto file = project.AcceptSceneDrop(); !file.empty())
+                PlaceAsset(file, &object, nullptr);
+        }
+        if (object.asset && object.kind != ObjectKind::Image)
         {
             ImGui::TextDisabled("%s", object.asset->filename().u8string().c_str());
             ImGui::SetItemTooltip("%s", object.asset->u8string().c_str());
@@ -992,23 +1149,18 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
         ImGui::Separator();
         if (object.ui)
         {
-            if (ComponentInspector::Header(object, scene, Component::UI, object.KindName(), sceneDirty))
+            if (ComponentInspector::Section section{object, scene, Component::UI, object.KindName(), sceneDirty})
             {
                 canvas.Inspector(object, scene);
                 if (object.kind == ObjectKind::Image)
-                {
-                    ImGui::Button("Drop image here", {-1, 0});
-                    const auto file = project.AcceptSceneDrop();
-                    if (!file.empty())
-                        AssignImage(file, selectedObject, nullptr);
-                }
+                    sceneDirty |= ComponentInspector::DrawImage(object,project);
             }
             if (!object.ui)
                 hierarchy.dirty = true;
         }
         else
         {
-            if (object.transform && ComponentInspector::Header(object, scene, Component::Transform, "Transform", sceneDirty))
+            if (ComponentInspector::Section section{object, scene, Component::Transform, "Transform", sceneDirty, object.transform})
             {
                 const Vector3 oldPosition = object.position;
                 const Vector3 oldRotation = object.rotation;
@@ -1026,11 +1178,15 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
                     TransformSelection edit;
                     edit.Capture(hierarchy, oldPosition, oldRotation, oldScale);
                     edit.Apply(*selectedObject);
+                    animation.TransformEdited();
                 }
             }
             DrawSpecialInspector(object);
+            ComponentInspector::DrawMeshRenderer(object, scene, project, sceneDirty);
             sceneDirty |= ComponentInspector::Draw(*selectedObject, scene, project);
+            animation.Inspector(object,scene,project,sceneDirty);
         }
+        sceneDirty |= ComponentInspector::DrawScripts(object,scene,project);
         ImGui::PopID();
     }
     else
@@ -1137,7 +1293,7 @@ void DrawSceneMarkers(ImDrawList& draw, glm::vec2 origin, glm::vec2 size, glm::v
             renderer.Project(glm::vec3(p.x,p.y,p.z) - rotation[2], projected, depth))
             draw.AddLine(ToImVec(center), ToImVec(origin + projected * size), color, 2);
         const auto point = ToImVec(center);
-        draw.AddCircleFilled(point, markerRadius, IM_COL32(18, 23, 33, 245), 24);
+        draw.AddCircleFilled(point, markerRadius, EditorTheme::Recess, 24);
         const bool hovered = glm::distance(center, mouse) <= markerRadius;
         if (hierarchy.selected.count(item.get()) || hovered)
             draw.AddCircle(point, markerRadius, color, 24, 1.5f);
@@ -1147,13 +1303,113 @@ void DrawSceneMarkers(ImDrawList& draw, glm::vec2 origin, glm::vec2 size, glm::v
     }
 }
 
+void DrawUIWorkspace(bool add, bool fit)
+{
+    static ImVec2 pan{};
+    static float zoom = 1;
+    if (fit)
+    {
+        pan = {};
+        zoom = 1;
+    }
+    const auto area = ImGui::GetContentRegionAvail();
+    const auto start = ImGui::GetCursorScreenPos();
+    const ImVec2 end(start.x + area.x, start.y + area.y);
+    sceneMin = start;
+    sceneMax = end;
+    ImGui::InvisibleButton("##canvas", area, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
+    const bool hover = ImGui::IsItemHovered();
+    const auto cursor = ImGui::GetMousePos();
+    const auto& io = ImGui::GetIO();
+    const ImVec2 mid(start.x + area.x/2, start.y + area.y/2);
+    if (hover && io.MouseWheel)
+    {
+        const float old = zoom;
+        zoom = std::clamp(zoom * std::pow(1.15f, io.MouseWheel), .25f, 6.f);
+        pan.x += (cursor.x - mid.x - pan.x) * (1 - zoom/old);
+        pan.y += (cursor.y - mid.y - pan.y) * (1 - zoom/old);
+    }
+    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Middle))
+    {
+        pan.x += io.MouseDelta.x;
+        pan.y += io.MouseDelta.y;
+    }
+    const auto file = project.AcceptSceneDrop();
+    if (!file.empty() && IsImageFile(file))
+        AssignImage(file, nullptr, nullptr);
+    if (add || (hover && ImGui::IsMouseClicked(ImGuiMouseButton_Right)))
+        ImGui::OpenPopup("Add UI");
+    auto& draw = *ImGui::GetWindowDrawList();
+    draw.PushClipRect(start, end, true);
+    draw.AddRectFilled(start, end, EditorTheme::Recess);
+    const ImVec2 center(mid.x + pan.x, mid.y + pan.y);
+    const ImVec2 size(std::max(1.f,area.x-40)*zoom, std::max(1.f,area.y-40)*zoom);
+    const ImVec2 origin(center.x-size.x/2, center.y-size.y/2);
+    const auto* root = selectedObject ? selectedObject->Canvas() : nullptr;
+    if (!root)
+        for (const auto& item : scene.GetObjects())
+            if (item->kind == ObjectKind::Canvas) { root = item.get(); break; }
+    const float aspect = root ? root->ui->size[0]/root->ui->size[1] : 16.f/9;
+    const float half = std::min(size.x, size.y*aspect) / 2;
+    const ImVec2 a(center.x-half,center.y-half/aspect), b(center.x+half,center.y+half/aspect);
+    draw.AddRectFilled(a,b,EditorTheme::Header);
+    draw.AddRect(a,b,EditorTheme::Pressed);
+    const float step = 24 * std::clamp(zoom,.6f,2.f);
+    for (float x = start.x+std::fmod(center.x-start.x,step); x < end.x; x += step)
+        draw.AddLine({x,start.y},{x,end.y},IM_COL32(220,220,220,15));
+    for (float y = start.y+std::fmod(center.y-start.y,step); y < end.y; y += step)
+        draw.AddLine({start.x,y},{end.x,y},IM_COL32(220,220,220,15));
+    canvas.Layout(scene,origin,size);
+    auto* hit = hover ? canvas.Hit(cursor) : nullptr;
+    const bool click = hover && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    if (click) SelectObject(hit);
+    canvas.Interact(hit, selectedObject, click);
+    canvas.Draw(draw,selectedObject,cursor);
+    draw.PopClipRect();
+    if (ImGui::BeginPopup("Add UI"))
+    {
+        DrawWidgetMenu(nullptr, true);
+        ImGui::EndPopup();
+    }
+}
+
 void DrawSceneViewport(GLFWwindow* window, float deltaTime,
     const glm::vec2& position, const glm::vec2& size)
 {
     BeginPanel("Scene", position, size, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    DrawSceneTools(gizmo);
     static SceneDisplay display;
+    const bool narrow = ImGui::GetContentRegionAvail().x < 470;
+    bool add = false, fit = false;
+    if (uiEditor)
+    {
+        add = ImGui::Button("+ UI", {66,32});
+        ImGui::SameLine(0,4);
+        fit = ImGui::Button("Fit", {54,32});
+    }
+    else
+        DrawSceneTools(gizmo);
+    if (!narrow) ImGui::SameLine();
+    const bool next = !narrow ? DrawViewportTabs(uiEditor) : uiEditor;
+    ImGui::SameLine();
+    ImGui::BeginDisabled(uiEditor);
     sceneDirty |= DrawSceneDisplay(display, viewportQuality);
+    ImGui::EndDisabled();
+    const bool requested = narrow ? DrawViewportTabs(uiEditor) : next;
+    if (requested != uiEditor)
+    {
+        uiEditor = requested;
+        if (cameraCaptured) SetCameraCapture(window, false);
+        if (snapMove.Active()) snapMove.End(true);
+        gizmo.EndDrag();
+        canvas.CancelPress();
+        sceneDirty = true;
+    }
+    if (uiEditor)
+    {
+        DrawUIWorkspace(add, fit);
+        ImGui::End();
+        return;
+    }
     const ImVec2 area = ImGui::GetContentRegionAvail();
     const ImVec2 topLeft = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("Scene viewport", area,
@@ -1200,6 +1456,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
     if (!dropped.empty())
     {
         const SceneRay ray = renderer.Ray((mouse - origin) / viewportSize);
+        ImGui::SetWindowFocus();
         PlaceAsset(dropped, nullptr, &ray);
     }
 
@@ -1248,7 +1505,10 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
             }
             if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
                 (snapMove.Tracking() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)))
+            {
                 snapMove.End(false);
+                animation.TransformEdited();
+            }
         }
     }
     else if (editUI && !widget && hovered && !cameraCaptured && leftClick)
@@ -1275,6 +1535,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
         if (gizmo.ApplyDrag(renderer, *selectedObject, mouse))
         {
             dragSelection.Apply(*selectedObject);
+            animation.TransformEdited();
             sceneDirty = true;
         }
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
@@ -1293,7 +1554,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
     static bool sceneAvailable = false;
     if (sceneDirty || renderWidth != lastRenderWidth || renderHeight != lastRenderHeight)
     {
-        sceneAvailable = renderer.BeginScene(renderWidth, renderHeight);
+        sceneAvailable = renderer.BeginScene(renderWidth, renderHeight, glm::vec3(36,37,38) / 255.f);
         if (sceneAvailable)
         {
             renderer.DrawGrid();
@@ -1306,6 +1567,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
                 if ((selected || display.allColliders) && object->ActiveCollider() != Collider::None)
                     outlines.push_back(object.get());
             }
+            renderer.DrawTransparent();
             renderer.DrawColliders(outlines);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
@@ -1328,7 +1590,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
             if (snapMove.snapped && renderer.Project(snapMove.contact, projected, depth))
             {
                 const auto point = ToImVec(origin + projected * viewportSize);
-                draw.AddCircleFilled(point, 6, IM_COL32(24, 34, 43, 255));
+                draw.AddCircleFilled(point, 6, EditorTheme::Recess);
                 draw.AddCircle(point, 5, IM_COL32(96, 255, 193, 255), 16, 2);
             }
         }
@@ -1348,6 +1610,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
 
 void DrawEditor(GLFWwindow* window, float deltaTime)
 {
+    if (history.Empty()) CommitSceneEdit();
     if (snapMove.Active() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
         !ImGui::IsMouseHoveringRect(sceneMin, sceneMax, false))
     {
@@ -1361,23 +1624,45 @@ void DrawEditor(GLFWwindow* window, float deltaTime)
     HandleObjectShortcuts();
     DrawMenu(window);
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    constexpr float gap = 8.0f;
+    constexpr float gap = 4.0f;
     const glm::vec2 start(viewport->WorkPos.x + gap, viewport->WorkPos.y + gap);
     const float width = viewport->WorkSize.x;
     const float hierarchyWidth = std::clamp(width * 0.18f, 156.0f, 224.0f);
     const float inspectorWidth = std::clamp(width * 0.22f, 224.0f, 300.0f);
     const float sceneWidth = width - hierarchyWidth - inspectorWidth - gap * 4.0f;
     const float panelHeight = viewport->WorkSize.y - gap * 2.0f;
-    const float projectHeight = std::clamp(panelHeight * 0.31f, std::max(project.MinimumHeight(), 168.0f), 280.0f);
+    static float dockHeight = 0;
+    const float preferred = dockHeight > 0 ? dockHeight : std::max(215.f, panelHeight * .33f);
+    const float projectHeight = std::clamp(preferred, 145.f, std::max(145.f,panelHeight - 182.f));
     const float upperHeight = panelHeight - projectHeight - gap;
     DrawHierarchy(start, {hierarchyWidth, upperHeight});
     DrawInspector({start.x + hierarchyWidth + sceneWidth + gap * 2.0f, start.y}, {inspectorWidth, panelHeight});
     DrawSceneViewport(window, deltaTime, {start.x + hierarchyWidth + gap, start.y}, {sceneWidth, upperHeight});
-    BeginPanel("Project Window", {start.x, start.y + upperHeight + gap},
+    BeginPanel("Workspace", {start.x, start.y + upperHeight + gap},
         {hierarchyWidth + sceneWidth + gap, projectHeight}, ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar);
-    project.Draw();
+    ImGui::SetCursorPos({0,0});
+    ImGui::InvisibleButton("##resizeDock",{ImGui::GetWindowWidth(),7});
+    if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+    {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+        if (ImGui::IsItemActive())
+            dockHeight = std::clamp(projectHeight - ImGui::GetIO().MouseDelta.y,145.f,std::max(145.f,panelHeight-182.f));
+    }
+    auto grip = ImGui::GetItemRectMin();
+    grip.x += ImGui::GetWindowWidth()*.5f;
+    ImGui::GetWindowDrawList()->AddLine({grip.x-22,grip.y+4},{grip.x+22,grip.y+4},
+        ImGui::IsItemHovered() ? EditorTheme::Accent : EditorTheme::Hover,2);
+    ImGui::SetCursorPos({8,7});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4,4});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{6,4});
+    animation.Draw(scene,selectedObject,project,deltaTime,sceneDirty);
+    ImGui::PopStyleVar(2);
     ImGui::End();
 
+    // A drag, inline rename or snap placement is one history step.
+    if (!snapMove.Active() && !gizmo.IsDragging() && !ImGui::IsAnyItemActive() &&
+        !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        CommitSceneEdit();
 }
 
 void ReportGlfwError(int, const char* description)
@@ -1441,13 +1726,31 @@ int main()
             return;
         const bool overHierarchy = x >= hierarchyMin.x && x < hierarchyMax.x &&
             y >= hierarchyMin.y && y < hierarchyMax.y;
-        ProjectPanel::Placement onModel;
+        const bool overScene = count == 1 && IsImageFile(std::filesystem::u8path(paths[0])) &&
+            x >= sceneMin.x && x < sceneMax.x && y >= sceneMin.y && y < sceneMax.y;
+        // Resolve the target now. The async import can finish after the cursor or camera moves.
+        int targetId = 0;
         if (overHierarchy)
-            onModel = [](const auto& path, auto model)
+        {
+            for (const auto& row : dropRows)
+                if (x >= row.min.x && x < row.max.x && y >= row.min.y && y < row.max.y)
+                    targetId = row.id;
+        }
+        else if (overScene && !uiEditor)
+        {
+            const glm::vec2 point((x-sceneMin.x)/(sceneMax.x-sceneMin.x), (y-sceneMin.y)/(sceneMax.y-sceneMin.y));
+            if (auto* hit = PickObject(renderer.Ray(point))) targetId = hit->id;
+        }
+        ProjectPanel::Placement onModel;
+        if (overHierarchy || overScene)
+            onModel = [targetId,overHierarchy](const auto& path, auto model)
             {
                 if (IsImageFile(path))
-                    AssignImage(path, nullptr, nullptr);
-                else
+                {
+                    auto* object = scene.Find(targetId);
+                    if (!targetId || object) PlaceAsset(path, object, nullptr);
+                }
+                else if (overHierarchy)
                     FinishPlacement(path, std::move(model), 0, std::nullopt);
             };
         project.Import(count, paths, onModel);
@@ -1486,13 +1789,14 @@ int main()
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, displayWidth, displayHeight);
-        glClearColor(0.061f, 0.075f, 0.101f, 1.0f);
+        const auto divider = ImGui::ColorConvertU32ToFloat4(EditorTheme::Divider);
+        glClearColor(divider.x, divider.y, divider.z, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(window);
         game.Draw(window, qualitySettings[viewportQuality], deltaTime);
 
-        if ((!game.Running() || game.Paused()) && !cameraCaptured && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        if (!animation.Playing() && (!game.Running() || game.Paused()) && !cameraCaptured && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
             glfwWaitEventsTimeout(0.05);
         if (viewportQuality == Low)
         {
@@ -1506,6 +1810,9 @@ int main()
     }
 
     game.Stop(window);
+    pendingPlayScene = Scene{};
+    project.ReleasePreviews();
+    history = {}; // Release retained mesh and texture handles while OpenGL is current.
     scene.GetObjects().clear();
     if (SUCCEEDED(comStatus))
         CoUninitialize();

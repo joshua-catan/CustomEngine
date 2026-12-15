@@ -20,10 +20,18 @@ find_package(Bullet MODULE REQUIRED)
 
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/external/imgui")
 
+set_source_files_properties(src/engine/ScriptRuntime.cpp PROPERTIES
+    COMPILE_DEFINITIONS "MEST_CXX=\"${CMAKE_CXX_COMPILER}\";MEST_SDK=\"${CMAKE_CURRENT_SOURCE_DIR}/sdk\"")
+
 set(GAMEPLAY_SOURCES
+    src/engine/ScriptRuntime.cpp
+    src/engine/ScriptSource.cpp
     src/engine/Model.cpp
     src/engine/Scene.cpp
     src/engine/Gameplay.cpp
+    src/engine/Animation.cpp
+    src/engine/Animator.cpp
+    src/engine/AnimationImport.cpp
     src/engine/PrimitiveMeshes.cpp
 )
 set(GAMEPLAY_LIBRARIES
@@ -35,7 +43,10 @@ add_executable(MyEngine
     src/main.cpp
     src/editor/TransformGizmo.cpp
     src/editor/ProjectPanel.cpp
+    src/editor/AssetPreviews.cpp
     src/editor/CanvasEditor.cpp
+    src/editor/AnimationEditor.cpp
+    src/editor/AnimatorGraph.cpp
     src/editor/ComponentInspector.cpp
     ${GAMEPLAY_SOURCES}
     src/engine/Renderer.cpp
@@ -59,7 +70,7 @@ target_include_directories(MyEngine PRIVATE
 
 target_compile_definitions(MyEngine PRIVATE ENGINE_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Assets")
 
-target_link_libraries(MyEngine PRIVATE ${GAMEPLAY_LIBRARIES} windowscodecs ole32 glfw)
+target_link_libraries(MyEngine PRIVATE ${GAMEPLAY_LIBRARIES} windowscodecs ole32 comdlg32 shell32 gdi32 glfw)
 
 add_executable(GameplayTests EXCLUDE_FROM_ALL tests/GameplayTests.cpp ${GAMEPLAY_SOURCES})
 target_include_directories(GameplayTests PRIVATE src ${BULLET_INCLUDE_DIRS})

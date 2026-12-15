@@ -3,6 +3,7 @@
 #include "CanvasEditor.h"
 #include "engine/Renderer.h"
 #include "engine/Gameplay.h"
+#include "engine/ScriptRuntime.h"
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 #include <backends/imgui_impl_opengl3.h>
@@ -27,6 +28,7 @@ struct QualitySetting
 class GameWindow
 {
 public:
+    std::string error;
     bool Running() const { return window != nullptr; }
     bool Paused() const { return paused; }
 
@@ -41,7 +43,8 @@ public:
         glfwSetWindowTitle(window, paused ? "mestEngine - Game (Paused)" : "mestEngine - Game");
     }
 
-    bool Play(GLFWwindow* editor, const Scene& source, Vector3 position, float yaw, float pitch)
+    bool Play(GLFWwindow* editor, const Scene& source, Vector3 position, float yaw, float pitch,
+              std::unique_ptr<ScriptRuntime> compiled = {})
     {
         if (Running())
         {
@@ -62,6 +65,17 @@ public:
             return false;
         }
         world = source.Clone();
+        scripts = std::move(compiled);
+        if (scripts)
+        {
+            try { scripts->Start(world); }
+            catch (const std::exception& e) { error = e.what(); }
+            if (!error.empty())
+            {
+                Stop(editor);
+                return false;
+            }
+        }
         gameplay = std::make_unique<Gameplay>(world);
         captureRequested = true;
         cameraPosition = position;
@@ -117,7 +131,10 @@ public:
         }
         glfwDestroyWindow(window);
         renderer.Shutdown();
+        scripts.reset();
+        auto reason = std::move(error);
         *this = GameWindow{};
+        error = std::move(reason);
         if (glfwGetWindowAttrib(editor, GLFW_ICONIFIED))
             glfwRestoreWindow(editor);
         if (glfwGetWindowAttrib(editor, GLFW_VISIBLE))
@@ -154,9 +171,20 @@ public:
             const auto delta = captured ? glm::vec2(mx - lastX, my - lastY) : glm::vec2(0);
             lastX = mx;
             lastY = my;
-            changed = gameplay->Update(dt, delta, [&](int key) {
-                return glfwGetKey(window, key) == GLFW_PRESS;
-            });
+            const std::function<bool(int)> held = [&](int key) {
+                return key >= GLFW_KEY_SPACE && key <= GLFW_KEY_LAST && glfwGetKey(window, key) == GLFW_PRESS;
+            };
+            if (scripts)
+            {
+                try { changed = scripts->Update(dt, held); }
+                catch (const std::exception& e) { error = e.what(); }
+                if (!error.empty())
+                {
+                    Stop(editor);
+                    return;
+                }
+            }
+            changed = gameplay->Update(dt, delta, held, changed);
         }
 
         // VAOs belong to the editor GL context. Share only the finished texture.
@@ -189,6 +217,7 @@ public:
                 }
                 renderer.DrawObject(*item, false);
             }
+            renderer.DrawTransparent();
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glFinish();
             renderedSize = size;
@@ -251,6 +280,7 @@ private:
     bool paused = false;
     Scene world;
     std::unique_ptr<Gameplay> gameplay;
+    std::unique_ptr<ScriptRuntime> scripts;
     CanvasEditor canvas;
     Renderer renderer;
     Vector3 cameraPosition;

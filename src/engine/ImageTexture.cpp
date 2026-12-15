@@ -39,6 +39,11 @@ bool IsImageFile(const std::filesystem::path& path)
 
 std::shared_ptr<ImageTexture> LoadImageTexture(const std::filesystem::path& path, bool material)
 {
+    return UploadImage(DecodeImage(path, 2048, material), material);
+}
+
+ImagePixels DecodeImage(const std::filesystem::path& path, unsigned maxSide, bool material)
+{
     if (material && !IsMaterialImage(path))
         return {};
     ComPtr<IWICImagingFactory> factory;
@@ -63,16 +68,15 @@ std::shared_ptr<ImageTexture> LoadImageTexture(const std::filesystem::path& path
             return {};
     }
 
-    const float aspect = static_cast<float>(width) / height;
     ComPtr<IWICBitmapScaler> scaler;
     IWICBitmapSource* source = frame.Get();
-    if (std::max(width, height) > 2048)
+    if (std::max(width, height) > maxSide)
     {
-        const float ratio = 2048.0f / std::max(width, height);
+        const float ratio = float(maxSide) / std::max(width, height);
         width = std::max(1u, static_cast<UINT>(width * ratio));
         height = std::max(1u, static_cast<UINT>(height * ratio));
         if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
-            FAILED(scaler->Initialize(source, width, height, WICBitmapInterpolationModeLinear)))
+            FAILED(scaler->Initialize(source, width, height, maxSide <= 96 ? WICBitmapInterpolationModeFant : WICBitmapInterpolationModeLinear)))
             return {};
         source = scaler.Get();
     }
@@ -82,8 +86,15 @@ std::shared_ptr<ImageTexture> LoadImageTexture(const std::filesystem::path& path
     std::vector<unsigned char> pixels(width * height * 4);
     if (FAILED(converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(pixels.size()), pixels.data())))
         return {};
+    return {width, height, std::move(pixels)};
+}
+
+std::shared_ptr<ImageTexture> UploadImage(const ImagePixels& image, bool material)
+{
+    const auto& [width, height, pixels] = image;
+    if (!width || !height || pixels.size() != size_t(width)*height*4) return {};
     auto texture = std::make_shared<ImageTexture>();
-    texture->aspect = aspect;
+    texture->aspect = float(width) / height;
     GLint previous;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
     glGenTextures(1, &texture->id);
