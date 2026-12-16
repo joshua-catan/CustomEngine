@@ -1037,8 +1037,27 @@ void ProjectPanel::Draw()
             }
         }
     }
-    if (!overItem && ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-        ClearSelection();
+    auto& grid = *ImGui::GetWindowDrawList();
+    if (!overItem && ImGui::IsWindowHovered() && ImGui::IsMouseClicked(0) &&
+        ImGui::IsMouseHoveringRect(grid.GetClipRectMin(),grid.GetClipRectMax()))
+    {
+        selectionBox.Begin(selection);
+        if (!io.KeyCtrl && !io.KeyShift) ClearSelection();
+    }
+    if (selectionBox.Update(grid.GetClipRectMin(),grid.GetClipRectMax()))
+    {
+        auto result = selectionBox.Result();
+        const int first = std::max(0,int((grid.GetClipRectMin().y-start.y)/stride));
+        const int last = std::max(first,int((grid.GetClipRectMax().y-start.y)/stride)+1);
+        for (int i = first*columns; i < last*columns && i < int(entries.size()); ++i)
+        {
+            const ImVec2 pos{start.x + (i%columns)*(width+gap),start.y + (i/columns)*stride};
+            if (selectionBox.Intersects(pos,{pos.x+width,pos.y+height}))
+                selectionBox.Include(result,entries[i].path);
+        }
+        selection = std::move(result);
+        if (!selection.count(anchor)) anchor = selection.empty() ? fs::path{} : *selection.begin();
+    }
     ImGui::EndChild();
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
     {

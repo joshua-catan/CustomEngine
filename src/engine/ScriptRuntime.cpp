@@ -4,6 +4,7 @@
 #include "../../sdk/Script.h"
 #include <windows.h>
 #include <fstream>
+#include <cmath>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -76,6 +77,7 @@ struct ScriptRuntime::State
     std::vector<scripting::GameObject> objects;
     std::map<int,scripting::Image> images;
     std::map<int,scripting::Text> texts;
+    std::map<int,scripting::Animation> animations;
     std::vector<TransformKey> before;
     scripting::Context context{};
     std::vector<Instance> instances;
@@ -125,8 +127,11 @@ ScriptRuntime::Sources ScriptRuntime::Collect(const Scene& scene)
 {
     Sources files;
     for (const auto& object : scene.GetObjects())
+    {
+        if (object->scripts.empty() || !object->ActiveInHierarchy()) continue;
         for (const auto& script : object->scripts)
             if (script.enabled && script.file) files.insert(*script.file);
+    }
     return files;
 }
 
@@ -188,9 +193,22 @@ void ScriptRuntime::Start(Scene& world)
     s.before.resize(s.objects.size());
     s.context = {s.objects.data(), s.objects.size(), nullptr, [](const void* input, int key) {
         return (*static_cast<const std::function<bool(int)>*>(input))(key);
+    }, &world, [](void* scene,int id,const char* name,scripting::Parameter type,float value) {
+        if (!name || !std::isfinite(value)) return false;
+        auto* node = static_cast<Scene*>(scene)->Find(id);
+        while (node && !node->animator) node = node->parent;
+        if (!node || !node->Enabled(Component::Animator)) return false;
+        for (auto& parameter : node->animator->parameters)
+            if (parameter.name == name && int(parameter.type) == int(type))
+            {
+                parameter.value = value;
+                return true;
+            }
+        return false;
     }};
     for (auto& object : world.GetObjects())
     {
+        if (object->scripts.empty() || !object->ActiveInHierarchy()) continue;
         for (auto& binding : object->scripts)
         {
             if (!binding.enabled || !binding.file) continue;
@@ -211,6 +229,9 @@ void ScriptRuntime::Start(Scene& world)
                 case ScriptType::Transform: slot.transform = &byId.at(id)->transform; break;
                 case ScriptType::Image: slot.image = &s.images.at(id); break;
                 case ScriptType::Text: slot.text = &s.texts.at(id); break;
+                case ScriptType::Animation:
+                    slot.animation = &s.animations.try_emplace(id,scripting::Animation{&s.context,id}).first->second;
+                    break;
                 }
             }
             try

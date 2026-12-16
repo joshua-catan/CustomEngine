@@ -8,6 +8,11 @@
 #include "../../sdk/Vector3.h"
 
 class GameObject;
+class Scene;
+
+// Paths are relative to the Animator so a clip can be reused on duplicate hierarchies.
+using AnimationTargets = std::map<std::string,int>;
+AnimationTargets AnimationPaths(const Scene& scene, const GameObject& root);
 
 struct TransformKey
 {
@@ -21,9 +26,15 @@ struct AnimationClip
     static constexpr int MaxFrame = 100000;
     std::shared_ptr<std::filesystem::path> file;
     std::string name;
-    int fps = 30, end = 60;
+    int fps = 30;
     bool loop = true;
-    std::map<int, TransformKey> keys;
+    using Track = std::map<int,TransformKey>;
+    Track keys;
+    std::map<std::string,Track> children;
+    Track& Keys(const std::string& path) { return path.empty() ? keys : children[path]; }
+    const Track& ReadKeys(const std::string& path) const;
+    size_t MarkerCount() const;
+    static bool SampleTrack(const Track& track, GameObject& object, double frame);
     std::map<int, std::string> events;
 
     bool Sample(GameObject& object, double frame) const;
@@ -52,12 +63,19 @@ struct AnimationParameter
     float value = 0;
 };
 enum class Comparison { Equal, NotEqual, Above, Below };
-struct Transition
+struct Condition
 {
-    static constexpr int OnFinish = -1;
-    int from, to, parameter = OnFinish;
+    int parameter;
     Comparison comparison = Comparison::Equal;
     float threshold = 1;
+};
+struct Transition
+{
+    static constexpr int AnyState = -1;
+    int from, to;
+    // Empty conditions mean the end of the clip. Otherwise all must match.
+    std::vector<Condition> conditions;
+    float blend = .15f;
 };
 struct Animator
 {
@@ -66,6 +84,7 @@ struct Animator
     void SaveController() const;
     static Animator LoadController(const std::filesystem::path& path);
     int Connect(int from, int to);
+    int AddStateTrigger(int state);
     std::vector<AnimationParameter> parameters;
     std::vector<Transition> transitions;
     int entry = 0;
@@ -82,6 +101,17 @@ struct AnimationPlayer
     bool started = false;
     std::string lastEvent;
     unsigned eventCount = 0;
+    struct ChildPose
+    {
+        int id;
+        TransformKey rest, from;
+        bool driven = false;
+    };
+    std::map<std::string,ChildPose> children;
+    const Scene* scene = nullptr;
+    void Bind(const Scene& world, GameObject& root, const std::map<int,TransformKey>& originals = {});
+    TransformKey blendFrom;
+    double blendTime = 0, blendDuration = 0;
     // Events named after Trigger parameters can drive transitions in the same tick.
     bool Advance(GameObject& object, double seconds, bool evaluateTransitions = true);
 };

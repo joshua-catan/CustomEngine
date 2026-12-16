@@ -77,6 +77,7 @@ public:
         bool hasGeometry = false;
         for (const auto& item : scene.GetObjects())
         {
+            if (!item->ActiveInHierarchy()) continue;
             const auto position = WorldPosition(*item);
             const bool moves = hierarchy.Covered(item.get());
             if (moves && item->HasTransform() && !hierarchy.Covered(item->parent))

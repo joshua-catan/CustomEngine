@@ -219,14 +219,16 @@ bool Scene::SetParent(GameObject& object, GameObject* parent, bool keepWorld)
 
 void Scene::RemoveComponent(GameObject& object, Component type)
 {
-    if (type == Component::Transform || type == Component::UI)
+    if (type == Component::Transform || type == Component::UI || type == Component::Animator)
         for (auto& owner : objects)
             for (auto& script : owner->scripts)
                 for (auto it = script.references.begin(); it != script.references.end(); )
                 {
                     const auto field = it->first.type;
-                    if (it->second == object.id && (type == Component::Transform ? field == ScriptType::Transform :
-                        field == ScriptType::Text || field == ScriptType::Image))
+                    const bool removed = (type == Component::Transform && field == ScriptType::Transform) ||
+                        (type == Component::Animator && field == ScriptType::Animation) ||
+                        (type == Component::UI && (field == ScriptType::Text || field == ScriptType::Image));
+                    if (it->second == object.id && removed)
                         it = script.references.erase(it);
                     else ++it;
                 }

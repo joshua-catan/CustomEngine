@@ -1,3 +1,4 @@
+#include "ReferenceSlot.h"
 #include "CanvasEditor.h"
 #include <algorithm>
 #include <cmath>
@@ -17,7 +18,7 @@ void CanvasEditor::Layout(const Scene& scene, ImVec2 origin, ImVec2 size)
     std::unordered_map<GameObject*, std::vector<GameObject*>> children;
     for (const auto& object : scene.GetObjects())
     {
-        if (!object->ui)
+        if (!object->ui || !object->ActiveInHierarchy())
             continue;
         auto* parent = object->parent;
         while (parent && !parent->ui)
@@ -177,22 +178,8 @@ void CanvasEditor::Inspector(GameObject& object, const Scene& scene)
     if (object.kind == ObjectKind::Button)
     {
         ImGui::TextDisabled("Click toggles");
-        auto* target = scene.Find(ui.toggleTarget);
-        ImGui::SetNextItemWidth(-1);
-        if (ImGui::BeginCombo("##target", target ? target->name.c_str() : "None"))
-        {
-            if (ImGui::Selectable("None", !target))
-                ui.toggleTarget = 0;
-            for (const auto& candidate : scene.GetObjects())
-            {
-                if (!candidate->ui || candidate.get() == &object)
-                    continue;
-                ImGui::PushID(candidate->id);
-                if (ImGui::Selectable(candidate->name.c_str(), target == candidate.get()))
-                    ui.toggleTarget = candidate->id;
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
+        ReferenceSlot(scene,ui.toggleTarget,"None",[&](const GameObject& item) {
+            return item.ui && &item != &object;
+        }, "UI object");
     }
 }

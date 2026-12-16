@@ -37,7 +37,7 @@ class SceneHistory
     }
     static auto Fields(const GameObject& v)
     {
-        return std::tie(v.id,v.name,v.primitive,v.kind,v.disabled,v.transform,v.camera,v.capsuleHeight,
+        return std::tie(v.id,v.name,v.activeSelf,v.primitive,v.kind,v.disabled,v.transform,v.camera,v.capsuleHeight,
                         v.capsuleRadius,v.fieldOfView,v.viewDistance,v.collider,v.model,v.asset,v.scripts);
     }
 
@@ -146,8 +146,14 @@ public:
     bool CanUndo() const { return cursor > 0; }
     bool CanRedo() const { return cursor + 1 < states.size(); }
 
-    void Commit(const Scene& scene, const Hierarchy& h, int previewId = 0, const TransformKey* original = nullptr)
+    void Commit(const Scene& scene, const Hierarchy& h, int previewId = 0, const TransformKey* original = nullptr,
+                const std::map<int,TransformKey>& children = {})
     {
+        const auto poseFor = [&](int id) -> const TransformKey* {
+            if (id==previewId) return original;
+            auto found=children.find(id);
+            return found==children.end() ? nullptr : &found->second;
+        };
         const auto& objects = scene.GetObjects();
         auto* previous = Empty() ? nullptr : &states[cursor];
         size_t first = 0;
@@ -157,7 +163,7 @@ public:
             while (first < objects.size() && first < old.size())
             {
                 const auto& o = *objects[first];
-                if (!old[first]->Matches(o, o.id == previewId ? original : nullptr)) break;
+                if (!old[first]->Matches(o, poseFor(o.id))) break;
                 ++first;
             }
             if (first == objects.size() && first == old.size() && previous->camera == scene.mainCamera)
@@ -175,7 +181,7 @@ public:
         size_t index = 0;
         for (const auto& object : objects)
         {
-            const auto* pose = object->id == previewId ? original : nullptr;
+            const auto* pose = poseFor(object->id);
             if (previous)
             {
                 const auto& old = previous->records;

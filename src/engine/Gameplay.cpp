@@ -184,7 +184,7 @@ struct Gameplay::Simulation
         const auto* ray = source.raycast ? &*source.raycast : nullptr;
         if (ray && !source.Enabled(Component::Raycast)) return {};
         const auto* from = ray && ray->origin ? scene.Find(ray->origin) : &defaultOrigin;
-        if (!from || !from->HasTransform()) return {};
+        if (!source.ActiveInHierarchy() || !from || !from->ActiveInHierarchy() || !from->HasTransform()) return {};
         const auto origin = WorldPosition(*from);
         const auto direction = -glm::vec3(WorldRotation(from)[2]);
         float distance = ray ? ray->distance : reach;
@@ -246,13 +246,13 @@ struct Gameplay::Simulation
         const auto& source = carrier.player->raycast ? *carrier.player : *carrier.view;
         const auto hit = Cast(source, carrier.player, *carrier.view, player ? player->reach : 3.f);
         auto* target = hit ? hit->pickupTarget : nullptr;
-        if (!target || !target->HasTransform() || target->player ||
+        if (!target || !target->ActiveInHierarchy() || !target->HasTransform() || target->player ||
             target == carrier.view || carrier.view->HasAncestor(target))
             return nullptr;
         const auto& pickup = *pickups.at(target->id);
         if (!keys.at(pickup.keys[PickableObject::Pickup]).pressed) return nullptr;
         auto* anchor = scene.Find(pickup.hand ? pickup.hand : (player ? player->holdObject : 0));
-        if (!anchor || !anchor->HasTransform() || anchor->ui || anchor == target || anchor->HasAncestor(target))
+        if (!anchor || !anchor->ActiveInHierarchy() || !anchor->HasTransform() || anchor->ui || anchor == target || anchor->HasAncestor(target))
             return nullptr;
         for (const auto& other : carriers)
             if (other.player->HasAncestor(target) || (other.item && other.item->HasAncestor(target)))
@@ -401,11 +401,13 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene
 {
     for (const auto& item : scene.GetObjects())
     {
+        if (!item->ActiveInHierarchy()) continue;
         if (item->animator && item->animator->autoPlay && item->Enabled(Component::Animator) &&
             !item->animator->clips.empty() && !item->BodyActive())
         {
             AnimationPlayer player;
             player.state = item->animator->entry;
+            player.Bind(scene,*item);
             player.Advance(*item, 0);
             simulation->animations.emplace_back(item.get(), player);
         }
@@ -433,9 +435,9 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene
             // Horizontal input belongs exclusively to the body, never the camera.
             if (!view && !item->player && item.get() != body)
                 view = item.get();
-            if (view && !view->HasTransform())
+            if (view && (!view->ActiveInHierarchy() || !view->HasTransform()))
                 view = nullptr;
-            if (body && (body->HasCamera() || body == view || !body->HasTransform()))
+            if (body && (!body->ActiveInHierarchy() || body->HasCamera() || body == view || !body->HasTransform()))
                 body = nullptr;
             if (view || body)
                 simulation->looks.push_back({view, body, settings});
@@ -489,7 +491,7 @@ bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(i
         if (body.suspended) continue;
         if (!body.object->BodyActive() && !body.object->parent && !changed && !animated)
             continue;
-        if (!body.object->BodyActive() || changed)
+        if (!body.object->BodyActive() || changed || (animated && body.object->parent))
         {
             const auto pose = Pose(*body.object);
             body.rigid->setWorldTransform(pose);

@@ -63,6 +63,10 @@ For a walkable scene, follow the [first-person setup](#inspector-components-and-
 
 ### Inspector components and first-person controls
 
+The checkbox beside the object name enables or disables the selection. Disabling a parent also hides its descendants and suspends their components. Each child keeps its own checkbox setting. Disabled objects remain selectable in the Hierarchy. Restart Play to apply changes to a running game.
+
+Drag a Hierarchy row into a reference slot to assign an object. Click **x** beside an assigned slot to clear it. Slots accept only compatible objects.
+
 Right-click the Inspector with a 3D object selected. Components are added to the active object. Scroll to see additional sections. Click a section header to expand or collapse it. The three-dot menu lets you disable, enable, or delete that component. Disabling keeps its settings. An inactive or missing Transform uses the parent pivot with no local rotation and unit scale. Right-click to restore a deleted Transform. Player movement needs an enabled Transform and Rigid Body.
 
 The Scene shows enabled colliders on selected objects in green. Use the capsule icon at the top right of Scene view to show all colliders. These outlines stay out of Game view.
@@ -70,7 +74,7 @@ The Scene shows enabled colliders on selected objects in green. Use the capsule 
 1. Move any existing objects away from the spawn point. Add a Plane at Y = 0 and increase its X and Z scale. Right-click its Inspector and choose **Box Collider** or **Mesh Collider**. The Scene grid has no physics.
 2. Add a Capsule at Y = 1.1 with unit scale. Choose **Player Controller**. This sets a capsule collider and adds a 75 kg rigid body if needed. Adjust **Height**, **Radius**, **Walk speed**, and **Mass (kg)**. Height includes both rounded ends. These dimensions control collision and leave the visual mesh unchanged.
 3. Right-click the player in the Hierarchy and choose **Camera**. Set the camera's local position to (0, 0.7, 0) and local rotation to (0, 0, 0). Choose **Make active** if needed. The Camera component also works on an existing object and includes FOV and view distance.
-4. Add **Look Controller** once, to the camera or player. Check **View** and **Player body** in the Look Controller section. Use the dropdowns or drag Hierarchy objects into those fields. A child pivot can be used as the view if the camera is beneath it. Vertical mouse input tilts the view. Horizontal mouse input turns only the player body, changing the walking direction. A child camera inherits the turn without changing its local Y rotation.
+4. Add **Look Controller** once, to the camera or player. Check **View** and **Player body** in the Look Controller section. Drag Hierarchy objects into those fields. A child pivot can be used as the view if the camera is beneath it. Vertical mouse input tilts the view. Horizontal mouse input turns only the player body, changing the walking direction. A child camera inherits the turn without changing its local Y rotation.
 5. Click Play. Move with W, S, A and D. To rebind, click a movement key in the Inspector and press its replacement. Escape cancels rebinding. In Game, Escape releases the mouse for UI interaction. Click empty game space to capture it again. Pause stops physics and input. Restart play to apply editor changes.
 
 A collider alone is stationary. Add **Rigid Body** for gravity and collision response. Box colliders fit the mesh bounds and inherited scale. Mesh colliders use the actual triangles, including openings. They work on primitives and imported models. Prefer boxes for large moving objects on slower computers. Each object has one collision shape. Switching a player to Box or Mesh replaces its capsule. Choose Capsule again to edit height and radius.
@@ -120,6 +124,7 @@ SCRIPT(Spinner)
 | `Transform` | Object with a Transform | Local `position`, `rotation`, `scale` |
 | `Image` | Image widget | `visible`, RGBA `color[0..3]` |
 | `Text` | Text widget | `text`, `fontSize`, `visible`, RGBA `color[0..3]` |
+| `Animation` or `animation` | Object with an Animator | `playerAnim("Walk", true)` sets a Bool parameter |
 
 Use one declaration per statement directly inside the script class. Standard C++ uses `public:` above the fields. The editor also accepts `public GameObject cube;` as shorthand when building a temporary copy. External C++ tools may flag that shorthand. Check a field with `if (cube)` before use. Pointer declarations such as `Transform* hand = nullptr;` also work. Other types, arrays, macros and fields in included files are outside the Inspector's supported declarations.
 
@@ -158,7 +163,7 @@ The nearest collider blocks the ray. **Include meshes** also checks visible geom
 - **UI** contains Canvas, Panel, Text, Image, and Button. Right-click a Canvas or Panel to add a widget inside it. Widgets always need a Canvas. Creating a widget from a non-UI row adds a Canvas underneath that row if needed. From blank space, widgets use the first Canvas or create one.
 - Positions are relative to the parent's center. Positive X moves right and positive Y moves down. Drag widgets in Scene view or edit their size, offsets, visibility and color in the Inspector. Canvas reference size controls scaling.
 - Drag a PNG, JPEG, BMP, GIF or TIFF from the Project Window to the UI Editor, empty Scene space or a Canvas row to create an Image. Drop onto an existing Image row or its Inspector slot to replace its source. The Windows decoder uses the first frame and scales images to at most 2048 pixels on the longest side.
-- Select a Button, edit its label, and choose a UI target under **Click toggles**. Click it in Game view to show or hide the target. Returning to Scene resets preview changes.
+- Select a Button, edit its label, and drag another UI object into **Click toggles**. Click it in Game view to show or hide the target. Returning to Scene resets preview changes.
 
 ### Project Window
 
@@ -185,6 +190,8 @@ The nearest collider blocks the ray. **Include meshes** also checks visible geom
 
 ### Selection and parenting
 
+Drag a selection rectangle in the Scene with Move, Rotate or Scale active, or start on empty space in the Hierarchy or Project Window. Hold **Shift** to add items or **Ctrl** to toggle them. The Hand tool still pans the Scene. You can also start a rectangle to the right of a Hierarchy name. Dragging a file or Hierarchy label still moves or assigns it.
+
 - **Shift-click** selects a range in visible Hierarchy order. **Ctrl-click** toggles individual objects. Both modifiers also work when clicking shapes in the Scene.
 - **F2** opens an inline name field in the Hierarchy. You can also click the name in the Inspector. A blue outline marks the field being edited. Press Enter to finish or Escape to cancel.
 - **Ctrl+D** duplicates selected objects and their descendants, preserving their hierarchy. The selected copies are offset 1.25 units along world X.
@@ -201,8 +208,24 @@ The bottom panel has **Project Window** and **Animation** tabs. **Animation Stat
 1. Select a 3D object and click **Animation**. Click **Create Animation**, choose a folder and save a `.mestanim` file. The dialog starts in the current Project Window folder. Creating a clip or adding one through Animation States adds **Animator** automatically. You can also right-click the Inspector and add **Animator** yourself.
 2. Click **Record**. Move the playhead to frame 30, then drag a Scene handle or edit the Transform in the Inspector. Finishing the edit creates or updates one key at frame 30. On an empty clip, the original pose also gets a key at frame 0. Move to another frame and repeat. Scrubbing alone never adds keys.
 3. Click **Recording** to disarm automatic keying. For manual keys, use **Add Key**, **Update Key** or press **I** with the timeline focused.
-4. Press **Play** to preview. Drag the ruler to scrub, or use the previous and next key icons to jump between keys. Drag a gold diamond or blue event marker to an unused frame on its track to retime it. **Stop** restores the pose from before preview or scrubbing.
-5. Set **End**, **FPS** and **Loop** for the clip. Edits save automatically to the clip file. The **...** menu beside the clip name offers **Create Animation**, **Save** and **Save As**. **Save As** creates another clip and attaches it to the same object. Objects using the same file share edits. Removing a state leaves the clip on disk.
+4. Press **Play** to preview. Drag the ruler to scrub, or use the previous and next key icons to jump between keys. Drag a gold diamond or blue event flag to an unused frame on its track to retime it. **Stop** restores the pose from before preview or scrubbing.
+5. Set **FPS** and **Loop**. Playback ends at the last key or event. Frame 9 at 25 FPS gives a 0.36 second clip. Moving or deleting the last marker adjusts that duration. To hold a pose longer, paste its key at a later frame. Edits save automatically to the clip file. The **...** menu beside the clip name offers **Create Animation**, **Save** and **Save As**. **Save As** creates another clip and attaches it to the same object. Objects using the same file share edits. Removing a state leaves the clip on disk.
+
+Hold **Ctrl** and scroll over the timeline to zoom around the pointer. Scroll without Ctrl or middle-drag to pan. **Fit** returns to the whole clip. Click anywhere on the ruler or type a **Frame** up to 100,000, even beyond the last key. The two times show the playhead and clip duration in seconds.
+
+Click a key or event to select it. **Shift-click** adds markers and **Ctrl-click** toggles them. Drag selected markers together, or use **Ctrl+C**, move the playhead and press **Ctrl+V**. Pasting replaces markers on matching tracks at the destination. Dragging onto an unrelated existing marker cancels the move. **Delete** or **X** removes the selection when the timeline has focus. Right-click a marker for the same editing commands.
+
+#### Animate a child in the parent clip
+
+1. Select the parent, create or open its clip and click **Record**.
+2. Select a child in the Hierarchy. The parent clip and playhead stay open. A highlighted row shows the object you are editing. A child without keys simply follows the parent with its existing local offset.
+3. Choose a frame and change the child's local Transform in the Inspector or with the Scene handles. You can also click **Add Key** without recording. The child's keys appear on its own row. It needs no additional Animator.
+4. Click a row name to select the object. Scroll over the names to see more tracks. Drag, copy and delete child keys the same way as parent keys. A single copied track pastes onto the selected row. Removing every key on a child restores its original local pose.
+5. Click **Stop** to restore the parent and children. Graph transitions blend keyed child transforms as well as the root. A state without that child track returns the child to its original local pose.
+
+The clip stores child paths relative to the parent, so a duplicate hierarchy with matching names can use the same file. Keep the names and hierarchy consistent. Renamed or moved tracks can show as **Missing**. Use distinct sibling names, since duplicates are matched by sibling order. Root-only clips retain the original file format. Clips with child tracks use version 2.
+
+Click **Add Event** at the playhead. Flags appear along the upper time ruler. Drag a flag to retime it, double-click to edit it or select it and press **Delete**. Events belong to the clip and are shared by all rows.
 
 Keys store local position, Euler rotation in degrees and scale together. Interpolation is linear, so a rotation from 0 to 360 makes a full turn. The Animator Inspector controls the entry clip, playback speed and **Play on start** in Game. Physics controls active rigid bodies in Game. Animate a child if you need both.
 
@@ -212,12 +235,55 @@ The first clip on an object creates a matching `.mestcontroller` file beside the
 
 **Animation States** appears when the selected 3D object has an enabled Animator with at least one state. To reuse a graph, add **Animator** in the Inspector and drag a `.mestcontroller` from the Project Window onto **Controller**. The graph opens with its saved states and transitions. Objects using the same controller share graph edits. Each object has its own global speed and play-on-start setting.
 
+- Use **+ State** to add an existing animation or create another clip. Each distinct clip has a state.
 - The green **Entry** arrow points to the orange default state. Drag from Entry to change it or right-click a state and choose **Set as default**.
 - Drag a node to arrange the graph. Drag empty space to pan, use the mouse wheel to zoom and click **Fit** to frame all nodes. Double-click a state to edit its animation.
 - Drag a node's right-hand circle onto another node to create a one-way transition. Alternatively, right-click and choose **Make transition**, then click the destination. Connect the reverse direction separately to return.
-- Click an arrow to edit its condition in the Animator Inspector. **On finish** switches at the end of the clip, including a loop boundary. Pick a parameter to use its condition instead. The first matching outgoing transition runs each update.
+- Click an arrow to open its transition in the Inspector. Set **Blend time** in seconds. New arrows default to 0.15 seconds. Zero switches immediately. With no conditions the arrow fires at the end of the clip, including a loop boundary. **+ Add condition** lets you choose or create a parameter. All conditions on that arrow must match. The first matching outgoing transition runs each update.
 - Select a state to rename it, change **State speed** or replace its **Motion** with a `.mestanim` from the Project Window. Right-click **Remove state** to detach it and remove its links. The motion file stays on disk.
 - Add Bool, Int, Float or Trigger parameters in **Parameters**. Click **Preview** to run the graph and change values to test transitions. Stopping restores the original pose and parameter values.
+
+### Control a Bool on another object's Animator
+
+Set **Idle** as the default and add **Walk** as a second state. In **Animation States**, choose **+ Parameter**, name it `Walk`, select **Bool**, and leave it unchecked. If a Trigger already uses that name, choose a different name such as `IsWalking` in both conditions and the script.
+
+Click the **Idle to Walk** arrow, choose **+ Add condition**, and set `Walk` to **True**. Create a separate **Walk to Idle** arrow with `Walk` set to **False**. A Bool keeps its value until changed. Test both directions by toggling the checkbox during **Preview**.
+
+```cpp
+#include <Script.h>
+
+class Movement : public Script
+{
+public:
+    using Script::Script;
+    animation playerAnim;
+
+    void Update() override
+    {
+        playerAnim("Walk", GetKey('W'));
+    }
+};
+
+SCRIPT(Movement)
+```
+
+Attach this script and drag the object with the Animator from the Hierarchy onto **playerAnim (Animation)** in the Inspector. The script can be on a different object. The call returns false if the slot is empty, the Animator is disabled, or the parameter is missing or has a different type.
+
+### Play movement states by name
+
+1. Add clips named **Idle**, **Walk**, **Backward**, **Left** and **Right**. Set Idle as the default.
+2. Choose **State triggers** then **Create for all states**. Each state gets a matching Trigger and an **Any State** transition. Existing global links are preserved. Use distinct names up to 63 bytes without conflicts with other parameter types.
+3. Click the blue arrow under a state to edit its conditions and blend time. Open **...** and choose **Remove transition** to delete the link. Right-click a state and choose **Any State transition** to build a custom global link. Global links without conditions stay inactive.
+4. Click **Preview** and use **Fire** beside a trigger. A matching trigger is consumed once. Triggering the active state keeps its playback position.
+5. Call `SetTrigger("Walk");` when forward movement starts and `SetTrigger("Idle");` when it ends. Send one movement trigger per change of direction. Renaming a state leaves existing parameter names intact.
+
+For directional walking with a single number, add an Int parameter named `Direction`. Connect Idle to Forward, Left and Back with **Equals** values 1, 2 and 3. Add return arrows to Idle when the value equals 0, plus direct links for switching directions. In a script on the animated object or its child, set the parameter in `Update()`.
+
+```cpp
+SetInteger("Direction", GetKey('W') ? 1 : GetKey('A') ? 2 : GetKey('S') ? 3 : 0);
+```
+
+`SetBool`, `SetFloat`, `SetInteger` and `SetTrigger` use the nearest Animator on the owner or its ancestors. They return false for missing or mismatched parameters. Controllers with Any State transitions use format 3. Other controllers use format 2. Existing version 1 files load with zero blend time until edited.
 
 For an event-driven transition, add a Trigger named `Done` and choose it as an arrow's condition. Open the source clip, move to a frame, click **Add Event**, type `Done` and choose **Apply**. Graph preview and Game fire the matching Trigger and consume it on transition. Single-clip preview displays events without changing states.
 
@@ -241,7 +307,7 @@ Drag one **PNG or JPEG** (.png, .jpg, .jpeg) from the Project Window or File Exp
 
 Imported meshes use their first UV set. Meshes without UVs use a planar projection per triangle, which can create seams. The six built-in shapes have their own texture coordinates.
 
-Primitives and imported models start with a **Mesh Renderer**. Choose a primitive under **Mesh**, drag a model from the Project Window, or drag another object from the Hierarchy to copy its mesh. This leaves the target's transform and material in place. Use **Opacity** for the whole mesh and **Cull back faces** to hide triangles facing away from the camera. Transparent meshes are sorted by their centers, so overlapping surfaces can show ordering artifacts.
+Primitives and imported models start with a **Mesh Renderer**. Right-click **Mesh** to choose a primitive, drag a model from the Project Window, or drag another object from the Hierarchy to copy its mesh. This leaves the target's transform and material in place. Use **Opacity** for the whole mesh and **Cull back faces** to hide triangles facing away from the camera. Transparent meshes are sorted by their centers, so overlapping surfaces can show ordering artifacts.
 
 **Mesh Renderer > Cast shadows** supports **On**, **Off**, and **Shadows only**. Shadows only hides the mesh while keeping its shadow. Partial opacity still casts a solid shadow in On mode. Fully transparent objects cast no shadow in On mode. **Receive shadows** controls whether other objects can shade it. Both apply in Scene and Game. The Scene toolbar's shadow button only changes the Scene preview. The eye hides camera and light icons and their guides. The bars open the quality menu, which affects both windows.
 

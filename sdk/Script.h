@@ -42,13 +42,18 @@ struct Text
     explicit operator bool() const { return assigned; }
 };
 
+struct Animation;
+
 struct Binding
 {
     GameObject* object = nullptr;
     Transform* transform = nullptr;
     Image* image = nullptr;
     Text* text = nullptr;
+    Animation* animation = nullptr;
 };
+
+enum class Parameter { Bool, Int, Float, Trigger };
 
 struct Context
 {
@@ -56,6 +61,19 @@ struct Context
     std::size_t count;
     const void* input;
     bool (*held)(const void*, int);
+    void* scene;
+    bool (*set)(void*,int,const char*,Parameter,float);
+};
+
+struct Animation
+{
+    Context* context = nullptr;
+    int id = 0;
+    explicit operator bool() const { return context && id != 0; }
+    bool operator()(const char* name, bool value) const
+    {
+        return *this && context->set(context->scene,id,name,Parameter::Bool,value);
+    }
 };
 }
 
@@ -74,11 +92,14 @@ protected:
     using Transform = scripting::Transform;
     using Image = scripting::Image;
     using Text = scripting::Text;
+    using Animation = scripting::Animation;
+    using animation = Animation;
 
     const scripting::Binding& BindingAt(std::size_t i) const { return bindings[i]; }
     Transform Value(Transform* p) { return p ? *p : Transform{emptyPosition,emptyRotation,emptyScale,false}; }
     GameObject Value(GameObject* p) { return p ? *p : GameObject{0,"",Value(static_cast<Transform*>(nullptr))}; }
     Image Value(Image* p) { return p ? *p : Image{hidden,black,false}; }
+    Animation Value(Animation* p) { return p ? *p : Animation{}; }
     Text Value(Text* p) { return p ? *p : Text{emptyText,size,hidden,black,false}; }
 
 public:
@@ -99,6 +120,23 @@ public:
                 return &context.objects[i];
         return nullptr;
     }
+    bool SetBool(const char* name, bool value)
+    {
+        return context.set(context.scene,gameObject.id,name,scripting::Parameter::Bool,value);
+    }
+    bool SetInteger(const char* name, int value)
+    {
+        return context.set(context.scene,gameObject.id,name,scripting::Parameter::Int,float(value));
+    }
+    bool SetFloat(const char* name, float value)
+    {
+        return context.set(context.scene,gameObject.id,name,scripting::Parameter::Float,value);
+    }
+    bool SetTrigger(const char* name)
+    {
+        return context.set(context.scene,gameObject.id,name,scripting::Parameter::Trigger,1);
+    }
+
     bool GetKey(int key) const
     {
         return context.input && context.held(context.input, key);

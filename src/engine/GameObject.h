@@ -35,7 +35,7 @@ struct LightSettings
 
 enum class Component { Transform, Camera, Light, Collider, RigidBody, Player, Look, UI, Material, Animator, MeshRenderer, Pickable, Raycast, Script, Count };
 
-enum class ScriptType { GameObject, Transform, Image, Text };
+enum class ScriptType { GameObject, Transform, Image, Text, Animation };
 
 struct ScriptField
 {
@@ -144,16 +144,23 @@ public:
     Primitive primitive = Primitive::Cube;
     ObjectKind kind = ObjectKind::Spatial;
     std::bitset<static_cast<size_t>(Component::Count)> disabled;
+    bool activeSelf = true;
+    bool ActiveInHierarchy() const
+    {
+        for (auto* node = this; node; node = node->parent)
+            if (!node->activeSelf) return false;
+        return true;
+    }
     bool Enabled(Component type) const { return !disabled.test(static_cast<size_t>(type)); }
     bool transform = true;
     bool HasTransform() const { return transform && Enabled(Component::Transform); }
     bool camera = false;
     bool HasCamera() const { return camera || kind == ObjectKind::Camera; }
-    bool CameraActive() const { return HasCamera() && Enabled(Component::Camera); }
-    bool LightActive() const { return light && Enabled(Component::Light); }
-    bool BodyActive() const { return rigidBody && Enabled(Component::RigidBody) && HasTransform(); }
+    bool CameraActive() const { return HasCamera() && Enabled(Component::Camera) && ActiveInHierarchy(); }
+    bool LightActive() const { return light && Enabled(Component::Light) && ActiveInHierarchy(); }
+    bool BodyActive() const { return rigidBody && Enabled(Component::RigidBody) && HasTransform() && ActiveInHierarchy(); }
     bool PlayerActive() const { return player && Enabled(Component::Player) && BodyActive(); }
-    Collider ActiveCollider() const { return Enabled(Component::Collider) ? collider : Collider::None; }
+    Collider ActiveCollider() const { return collider != Collider::None && Enabled(Component::Collider) && ActiveInHierarchy() ? collider : Collider::None; }
     float capsuleHeight = 2;
     float capsuleRadius = 0.5f;
     float fieldOfView = 60;
@@ -178,7 +185,7 @@ public:
     }
     bool RendersMesh() const
     {
-        return !stowed && primitive != Primitive::Empty && meshRenderer && Enabled(Component::MeshRenderer);
+        return !stowed && primitive != Primitive::Empty && meshRenderer && Enabled(Component::MeshRenderer) && ActiveInHierarchy();
     }
     bool VisibleMesh() const
     {

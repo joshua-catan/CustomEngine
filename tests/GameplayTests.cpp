@@ -196,6 +196,93 @@ static void TestMaterial()
     Check(!box->material && box->Enabled(Component::Material), "Material removal clears disabled state");
 }
 
+static void TestChildAnimation()
+{
+    Scene scene;
+    auto* root=scene.CreateObject("Root");
+    auto* arm=scene.CreateObject("Arm");
+    auto* hand=scene.CreateObject("Hand");
+    auto* sibling=scene.CreateObject("Arm");
+    arm->parent=sibling->parent=root;
+    hand->parent=arm;
+    arm->position.y=1;
+    hand->position.z=2;
+    sibling->position.y=5;
+    const auto paths=AnimationPaths(scene,*root);
+    Check(paths.at("Arm/Hand")==hand->id && paths.at("Arm#2")==sibling->id,"Child path binding");
+    AnimationClip clip;
+    clip.fps=20;
+    clip.loop=false;
+    clip.keys[0]={};
+    clip.keys[10].position.x=4;
+    clip.children["Arm/Hand"][0]=TransformKey::Read(*hand);
+    clip.children["Arm/Hand"][20].position.z=6;
+    clip.events[5]="Start";
+    auto file=std::filesystem::temp_directory_path()/("child-"+std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count())+".mestanim");
+    clip.Save(file);
+    auto loaded=AnimationClip::Load(file);
+    std::filesystem::remove(file);
+    Check(loaded.LastMarker()==20 && loaded.MarkerCount()==5 && loaded.events.at(5)=="Start",
+        "Child track extends clip and preserves events");
+    auto& animator=root->animator.emplace();
+    animator.clips.emplace_back(loaded);
+    auto game=scene.Clone();
+    Gameplay gameplay(game);
+    gameplay.Update(.5f,{},[](int){return false;});
+    Check(glm::distance(WorldPosition(*game.Find(hand->id)),glm::vec3(4,1,4))<.001f &&
+        game.Find(sibling->id)->position.y==5 && hand->position.z==2,"Local keys and unkeyed sibling");
+    animator.clips.emplace_back(AnimationClip{});
+    animator.transitions.push_back({0,1,{},.2f});
+    AnimationPlayer player;
+    player.Bind(scene,*root);
+    player.Advance(*root,1);
+    Check(hand->position.z==6 && player.state==1,"Child track at transition");
+    player.Advance(*root,.1);
+    Check(std::abs(hand->position.z-4)<.001f,"Child blend");
+    player.Advance(*root,.2);
+    Check(hand->position.z==2,"Unkeyed state restores local pose");
+}
+
+static void TestAnimationHierarchy()
+{
+    Scene scene;
+    auto* parent = scene.CreateObject("Root");
+    auto* child = scene.CreateObject("Child");
+    auto* leaf = scene.CreateObject("Leaf");
+    child->parent = parent;
+    leaf->parent = child;
+    child->position.x = leaf->position.x = 1;
+    auto& a = parent->animator.emplace();
+    AnimationClip clip;
+    clip.fps = 25;
+    clip.loop = false;
+    clip.keys[0] = {};
+    clip.keys[9] = {{2,0,0},{0,90,0},{2,2,2}};
+    a.clips.emplace_back(clip);
+    Gameplay play(scene);
+    play.Update(.36f,{},[](int){return false;});
+    Check(glm::distance(WorldPosition(*leaf),glm::vec3(2,0,-4)) < .001f &&
+        child->position.x == 1 && leaf->position.x == 1, "Nested animation keeps local offsets at 0.36 s");
+    clip.keys.clear();
+    clip.keys[0] = {{10,0,0}};
+    a.clips.emplace_back(clip);
+    a.parameters = {{"Move",ParameterType::Bool,1},{"Direction",ParameterType::Float,0}};
+    a.transitions.push_back({0,1,{{0},{1,Comparison::Below,0}},.2f});
+    AnimationPlayer player;
+    player.Advance(*parent,.36);
+    Check(player.state==0,"All transition conditions required");
+    a.parameters[1].value = -1;
+    player.Advance(*parent,.01);
+    Check(player.state==1 && parent->position.x==2,"Smooth transition starts at outgoing pose");
+    player.Advance(*parent,.1);
+    Check(std::abs(parent->position.x-6)<.001,"Smooth midpoint");
+    player.Advance(*parent,.2);
+    Check(parent->position.x==10 && player.frame==0,"Blend to static pose");
+    a.RemoveParameter(1);
+    Check(a.transitions.empty(),"Remove dependent multi-condition links");
+}
+
 static void TestAnimation()
 {
     Scene scene;
@@ -204,7 +291,6 @@ static void TestAnimation()
     auto& a = obj->animator.emplace();
     AnimationClip clip;
     clip.fps = 10;
-    clip.end = 10;
     clip.keys[0] = TransformKey::Read(*obj);
     clip.keys[10] = {{4,0,0},{0,360,0},{3,1,1}};
     clip.events = {{0,"Start"},{3,"Step"},{10,"Done"}};
@@ -220,7 +306,7 @@ static void TestAnimation()
     second.loop = false;
     a.clips.push_back(second);
     a.parameters.push_back({"Step",ParameterType::Trigger});
-    a.transitions.push_back({0,1,0});
+    a.transitions.push_back({0,1,{{0}},0});
     player.Advance(*obj,.25);
     Check(player.state == 1 && obj->position.x == 17 && a.parameters[0].value == 0, "Event trigger consumed");
     player.Advance(*obj,2);
@@ -274,9 +360,11 @@ static void TestAnimation()
     saved.parameters.push_back({"Moving",ParameterType::Bool,1});
     Check(saved.Connect(1,0)==0 && saved.Connect(1,0)==0 && saved.Connect(1,1)<0, "Unique directed state links");
     saved.Connect(0,1);
-    saved.transitions[1].parameter = 0;
+    saved.transitions[1].conditions.push_back({0});
     saved.SaveController();
     auto restored = Animator::LoadController(controller);
+    Check(restored.transitions.at(1).conditions.at(0).parameter == 0 &&
+        restored.transitions[1].blend == .15f, "Transition duration and conditions survive saving");
     Check(restored.entry==1 && restored.clips.size()==2 && restored.clips[1].x==210 &&
         restored.clips[1].y==-45 && restored.clips[1].name=="Walk forward" &&
         restored.clips[1].stateSpeed==.5f && restored.clips[1].events==clip.events &&
@@ -290,6 +378,39 @@ static void TestAnimation()
     Check(playback.state==0,"Finish links fire on loop boundary");
     playback.Advance(walker,.01);
     Check(playback.state==1,"Parameter link returns to first state");
+    Animator movement;
+    movement.controller=saved.controller;
+    for (auto name : {"Idle","Walk","Backward","Left","Right"})
+    {
+        movement.clips.emplace_back(loaded);
+        movement.clips.back().name=name;
+        int i=int(movement.clips.size())-1;
+        Check(movement.AddStateTrigger(i)==i && movement.AddStateTrigger(i)==i,"Unique state triggers");
+    }
+    movement.SaveController();
+    walker.animator=Animator::LoadController(controller);
+    AnimationPlayer moving;
+    for (int i : {1,3,4,2,0})
+    {
+        auto& p=walker.animator->parameters[i];
+        p.value=1;
+        moving.Advance(walker,.02);
+        Check(moving.state==i && !p.value,"Trigger from any state");
+        p.value=1;
+        moving.Advance(walker,.02);
+        Check(moving.frame>0 && !p.value,"Current trigger does not restart or queue");
+    }
+    walker.animator->RemoveParameter(2);
+    Check(walker.animator->transitions.size()==4,"Removed movement trigger");
+    Animator large;
+    large.controller = saved.controller;
+    large.clips.assign(1025,loaded);
+    large.SaveController();
+    Check(Animator::LoadController(controller).clips.size()==1025, "Large controller round trip");
+    std::ofstream(controller) << "MESTCONTROLLER 1\n2 0 1 0\nA " << std::quoted(file.filename().string()) <<
+        " 1 0 0\nB " << std::quoted(file.filename().string()) << " 1 100 0\n0 1 -1 0 1\n";
+    auto legacy = Animator::LoadController(controller);
+    Check(legacy.transitions[0].conditions.empty() && legacy.transitions[0].blend == 0, "Legacy controller");
     std::ofstream(controller)<<"MESTCONTROLLER 1 0 0 1 0 3 4 -1 0 0";
     bool badLink=false;
     try { Animator::LoadController(controller); } catch(const std::exception&) { badLink=true; }
@@ -486,6 +607,38 @@ static void TestMeshRenderer()
     Check(!cube->VisibleMesh() && !cube->meshRenderer, "Renderer removed");
 }
 
+static void TestObjectActivation()
+{
+    Scene scene;
+    SceneHistory history;
+    Hierarchy hierarchy;
+    auto* parent = scene.CreateObject("Group");
+    auto* child = scene.CreateObject("Cube");
+    child->parent = parent;
+    child->AddPickable();
+    child->AddScript(std::make_shared<std::filesystem::path>("Missing.cpp"));
+    auto* camera = scene.CreateSpecial(ObjectKind::Camera,parent);
+    auto* light = scene.CreateSpecial(ObjectKind::Point,parent);
+    const int id = child->id;
+    history.Commit(scene,hierarchy);
+    parent->activeSelf = false;
+    history.Commit(scene,hierarchy);
+    Check(child->activeSelf && !child->ActiveInHierarchy() && !child->VisibleMesh() &&
+        !child->CastsShadows() && !child->BodyActive() && child->ActiveCollider() == Collider::None &&
+        !light->LightActive() && !camera->CameraActive() && !scene.Camera(), "Inactive parent suppresses children");
+    Check(ScriptRuntime::Collect(scene).empty(), "Skip scripts under inactive parent");
+    auto copy = scene.Clone();
+    Gameplay game(copy);
+    game.Update(.05f,{},[](int){return false;});
+    Check(!copy.Find(id)->ActiveInHierarchy() && copy.Find(id)->position.y == 0, "Inactive in Play");
+    Check(history.Step(scene,hierarchy,false) && scene.Find(id)->ActiveInHierarchy(), "Undo object activation");
+    Check(history.Step(scene,hierarchy,true) && !scene.Find(id)->ActiveInHierarchy(), "Redo object activation");
+    child = scene.Find(id);
+    child->activeSelf = false;
+    child->parent->activeSelf = true;
+    Check(!child->VisibleMesh(), "Child retains its local state");
+}
+
 static void TestSceneHistory()
 {
     Scene scene;
@@ -565,11 +718,14 @@ public:
     Image picture;
     Text label;
     Transform* pointer = nullptr;
+    animation playerAnim;
+    Animation missing;
     /* Text unused; */
     void Start() override
     {
         gameObject.transform.position.y += 1;
         if (label) label.text = "Ready";
+        SetBool("Moving", true);
         if (picture) picture.visible = false;
     }
     void Update() override
@@ -581,6 +737,8 @@ public:
         if (pointer) pointer->position.z += 2;
         if (picture) picture.color[3] = .25f;
         if (label) label.fontSize = 42;
+        if (playerAnim && !playerAnim("Walk",GetKey('W'))) throw 1;
+        if (missing("Walk",true) || playerAnim("Jump",true) || playerAnim("Unknown",true)) throw 2;
     }
 };
 SCRIPT(Spin)
@@ -592,13 +750,24 @@ SCRIPT(Spin)
     auto* image = editor.CreateSpecial(ObjectKind::Image);
     auto fields = ReadScript(*file).fields;
     Check(fields == std::vector<ScriptField>{{ScriptType::GameObject,"cube"},{ScriptType::Transform,"position"},
-        {ScriptType::Image,"picture"},{ScriptType::Text,"label"},{ScriptType::Transform,"pointer"}},
+        {ScriptType::Image,"picture"},{ScriptType::Text,"label"},{ScriptType::Transform,"pointer"},
+        {ScriptType::Animation,"playerAnim"},{ScriptType::Animation,"missing"}},
         "Discover only public script fields");
     Check(!AcceptsScriptField(ScriptType::Image,*b) && !AcceptsScriptField(ScriptType::Text,*image) &&
         AcceptsScriptField(ScriptType::Text,*text) && AcceptsScriptField(ScriptType::GameObject,*image),
         "Typed script fields");
     a->AddScript(file);
+    a->animator.emplace().parameters.push_back({"Moving",ParameterType::Bool});
+    Check(!AcceptsScriptField(ScriptType::Animation,*b),"Reject objects without Animator");
+    b->animator.emplace().parameters={{"Walk",ParameterType::Bool},{"Jump",ParameterType::Trigger}};
+    b->animator->clips={AnimationClip{},AnimationClip{}};
+    b->animator->clips[0].name="Idle";
+    b->animator->clips[1].name="Walk";
+    // Switch immediately so blending does not overwrite the script's rotation under test.
+    b->animator->transitions={{0,1,{{0}},0},{1,0,{{0,Comparison::Equal,0}},0}};
+    Check(AcceptsScriptField(ScriptType::Animation,*b),"Accept Animator target");
     auto& refs = a->scripts.front().references;
+    refs[fields[5]]=b->id;
     refs[fields[0]] = refs[fields[1]] = refs[fields[4]] = b->id;
     refs[fields[2]] = image->id;
     refs[fields[3]] = text->id;
@@ -613,9 +782,18 @@ SCRIPT(Spin)
         runtime.Start(world);
         auto* first = world.Find(a->id);
         auto* other = world.Find(b->id);
+        Check(first->animator->parameters[0].value == 1, "Script drives Animator");
         Check(first->position.y == 1 && other->position.y == 1, "Start per attachment");
         Check(runtime.Update(.5f, [](int key){ return key == 'W'; }), "Script dirties scene");
+        Check(other->animator->parameters[0].value==1 && !other->animator->parameters[1].value,
+              "Animation field drives only the assigned Bool");
+        AnimationPlayer movement;
+        movement.Advance(*other,.1);
+        Check(movement.state==1,"Walk while W is held");
         runtime.Update(.5f, [](int){ return false; });
+        Check(!other->animator->parameters[0].value,"Release animation Bool");
+        movement.Advance(*other,.1);
+        Check(movement.state==0,"Return to Idle on release");
         Check(first->position.y == 1 && first->rotation.y == 1.5f && other->rotation.y == 1.5f,
               "Independent instances and frame timing");
         Check(other->position.x == 2 && other->scale.z == 3, "Script object and transform references");
@@ -626,6 +804,8 @@ SCRIPT(Spin)
         Check(a->position.y == 0 && b->scale.z == 1 && image->ui->visible && text->ui->text != "Ready",
               "Scripts are isolated to Play");
     }
+    editor.RemoveComponent(*b,Component::Animator);
+    Check(!refs.count(fields[5]) && refs.count(fields[0]),"Removing Animator clears only Animation references");
     editor.DeleteObject(b->id);
     Check(refs.size() == 2, "Clear typed script references");
     editor.RemoveComponent(*image,Component::UI);
@@ -642,11 +822,14 @@ SCRIPT(Spin)
 int main()
 {
     TestScripts();
+    TestObjectActivation();
     TestSceneHistory();
     TestPickup();
     TestPickupReferences();
     TestEquipAndRaycast();
     TestMeshRenderer();
+    TestChildAnimation();
+    TestAnimationHierarchy();
     TestAnimation();
     TestTextureCoordinates();
     TestMaterial();

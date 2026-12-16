@@ -1,3 +1,4 @@
+#include "ReferenceSlot.h"
 #include "EditorTheme.h"
 #include "ComponentInspector.h"
 #include "ObjectIcons.h"
@@ -254,38 +255,7 @@ void ObjectField(const char* label, Scene& scene, int& id, int excluded, bool bo
         return !item.ui && item.id != excluded && (!body || !item.HasCamera()) &&
             (!excludeTree || (&item != excludeTree && !item.HasAncestor(excludeTree)));
     };
-    const auto* target = scene.Find(id);
-    if (field && target && !valid(*target)) target = nullptr;
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##object", target ? target->name.c_str() : (id ? "Missing" : fallback)))
-    {
-        if (ImGui::Selectable(fallback, id == 0))
-            id = 0;
-        for (const auto& item : scene.GetObjects())
-        {
-            if (!valid(*item))
-                continue;
-            ImGui::PushID(item->id);
-            if (ImGui::Selectable(item->name.c_str(), id == item->id))
-                id = item->id;
-            ImGui::PopID();
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::BeginDragDropTarget())
-    {
-        const auto* data = ImGui::GetDragDropPayload();
-        if (data && data->IsDataType("HIERARCHY"))
-        {
-            auto* item = scene.Find(*static_cast<const int*>(data->Data));
-            if (item && valid(*item))
-            {
-                if (ImGui::AcceptDragDropPayload("HIERARCHY")) id = item->id;
-            }
-            else if (field) ImGui::SetTooltip("Requires %s", ScriptTypeName(field->type));
-        }
-        ImGui::EndDragDropTarget();
-    }
+    ReferenceSlot(scene,id,fallback,valid,field ? ScriptTypeName(field->type) : nullptr);
     ImGui::PopID();
 }
 
@@ -667,13 +637,13 @@ void DrawMeshRenderer(GameObject& object, Scene& scene, ProjectPanel& project, b
     ImGui::TextDisabled("Mesh");
     const auto label = object.primitive == Primitive::Model && object.asset ? object.asset->filename().u8string() :
         std::string(object.primitive < Primitive::Count ? primitiveNames[size_t(object.primitive)] : "Drop mesh");
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##mesh", label.c_str()))
+    DrawDropSlot("##mesh",label.c_str(),object.primitive != Primitive::Empty);
+    if (ImGui::BeginPopupContextItem("Mesh primitives"))
     {
         for (size_t i = 0; i < primitiveNames.size(); ++i)
-            if (ImGui::Selectable(primitiveNames[i], object.primitive == Primitive(i)))
+            if (ImGui::MenuItem(primitiveNames[i], nullptr, object.primitive == Primitive(i)))
                 assign(Primitive(i));
-        ImGui::EndCombo();
+        ImGui::EndPopup();
     }
     ImGui::SetItemTooltip("Drop a model, Hierarchy mesh or PNG/JPEG texture");
     if (ImGui::BeginDragDropTarget())

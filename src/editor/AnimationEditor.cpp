@@ -15,20 +15,20 @@
 namespace fs = std::filesystem;
 namespace
 {
-fs::path Pick(ProjectPanel& project)
+fs::path Pick(ProjectPanel& project, bool open = false)
 {
     wchar_t buffer[32768]{};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = GetActiveWindow();
     dialog.lpstrInitialDir = project.Directory().c_str();
-    dialog.lpstrTitle = L"Save animation";
+    dialog.lpstrTitle = open ? L"Add animation" : L"Save animation";
     dialog.lpstrFilter = L"mestEngine animation\0*.mestanim\0";
     dialog.lpstrFile = buffer;
     dialog.nMaxFile = 32768;
     dialog.lpstrDefExt = L"mestanim";
-    dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
-    if (!GetSaveFileNameW(&dialog))
+    dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | (open ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+    if (!(open ? GetOpenFileNameW(&dialog) : GetSaveFileNameW(&dialog)))
     {
         if (CommDlgExtendedError()) throw std::runtime_error("Could not open the file dialog.");
         return {};
@@ -118,79 +118,7 @@ bool Tool(Symbol icon, const char* hint, const char* label = "", bool active = f
     return pressed;
 }
 
-int Ruler(AnimationClip& clip, double frame, int& dragFrame, bool& dragEvent, bool& save)
-{
-    auto p = ImGui::GetCursorScreenPos();
-    float w = std::max(220.f,ImGui::GetContentRegionAvail().x);
-    const float h = std::clamp(ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeight() - 10,66.f,120.f);
-    const float row = (h-18)*.5f;
-    const float keyY = p.y+18+row*.5f, eventY = keyY+row;
-    ImGui::InvisibleButton("##tracks",{w,h});
-    auto* draw = ImGui::GetWindowDrawList();
-    const auto text = EditorTheme::Muted;
-    const auto gold = IM_COL32(251,191,90,255);
-    const auto blue = EditorTheme::Accent;
-    draw->AddRectFilled(p,{p.x+w,p.y+h},EditorTheme::Recess,5);
-    draw->AddText({p.x+8,keyY-7},text,"Transform");
-    draw->AddText({p.x+8,eventY-7},text,"Events");
-    float x0 = p.x+90, spacing = (w-115)/clip.end;
-    auto x = [&](double f){return x0+float(f)*spacing;};
-    int step = 1;
-    while (spacing*step < 44) step *= 2;
-    for (int f=0; f<=clip.end; f+=step)
-    {
-        draw->AddLine({x(f),p.y+19},{x(f),p.y+h-4},EditorTheme::Border);
-        draw->AddText({x(f)-3,p.y+3},text,std::to_string(f).c_str());
-    }
-    draw->AddLine({x0,p.y+18+row},{x(clip.end),p.y+18+row},EditorTheme::Border);
-    float last = -10;
-    for (auto& [f,key] : clip.keys)
-    {
-        float a = x(f), b = keyY;
-        if (a-last < 2) continue;
-        draw->AddQuadFilled({a,b-5},{a+5,b},{a,b+5},{a-5,b},gold);
-        last = a;
-    }
-    for (auto& [f,name] : clip.events)
-    {
-        float a = x(f), b = eventY;
-        draw->AddTriangleFilled({a-5,b-5},{a+5,b-5},{a,b+5},blue);
-        if (ImGui::IsItemHovered() && ImGui::IsMouseHoveringRect({a-5,b-7},{a+5,b+7}))
-            ImGui::SetTooltip("%d   %s",f,name.c_str());
-    }
-    draw->AddLine({x(frame),p.y+18},{x(frame),p.y+h-2},blue,2);
-    draw->AddCircleFilled({x(frame),p.y+18},4,blue);
-    auto mouse = ImGui::GetMousePos();
-    int target = int(std::round(std::clamp((mouse.x-x0)/spacing,0.f,float(clip.end))));
-    if (ImGui::IsItemActivated())
-    {
-        dragFrame = -1;
-        if (std::abs(mouse.x-x(target)) <= 6)
-        {
-            dragEvent = mouse.y >= p.y + 18 + row;
-            if ((dragEvent && clip.events.count(target)) ||
-                (std::abs(mouse.y-keyY) < 9 && clip.keys.count(target))) dragFrame = target;
-        }
-    }
-    if (dragFrame >= 0 && ImGui::IsItemDeactivated())
-    {
-        auto move = [&](auto& markers) {
-            if (markers.count(target) || !markers.count(dragFrame)) return;
-            auto node = markers.extract(dragFrame);
-            node.key() = target;
-            markers.insert(std::move(node));
-            save = true;
-        };
-        if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
-        {
-            if (dragEvent) move(clip.events);
-            else move(clip.keys);
-        }
-        dragFrame = -1;
-        return save ? target : -1;
-    }
-    return ImGui::IsItemActive() ? target : -1;
-}
+
 }
 
 namespace { bool Animated(const GameObject* o); }
@@ -224,7 +152,7 @@ void AnimationEditor::Tabs(ProjectPanel& project, bool animated)
             drop = path;
         }
     }
-    if (tab == Tab::Animation && !status.empty() && ImGui::GetContentRegionAvail().x > 620)
+    if (tab == Tab::Animation && !status.empty() && status.rfind("Saved ",0)!=0 && status.rfind("Opened ",0)!=0 && ImGui::GetContentRegionAvail().x > 620)
     {
         ImGui::SameLine(0,14);
         ImGui::AlignTextToFramePadding();
@@ -256,6 +184,8 @@ bool IsController(const fs::path& path)
 {
     return !_wcsicmp(path.extension().c_str(),L".mestcontroller");
 }
+constexpr const char* ParameterTypes[]={"Bool","Int","Float","Trigger"};
+
 void ParameterValue(ParameterType type, float& value);
 }
 
@@ -316,6 +246,7 @@ void AnimationEditor::AssignController(GameObject& o, ProjectPanel& project, con
     o.disabled.reset(size_t(Component::Animator));
     pendingController=0;
     controllerError.clear();
+    timeline.Reset();
     player=AnimationPlayer{o.animator->entry};
     graph={};
     imported.reset();
@@ -350,55 +281,130 @@ void AnimationEditor::Commit(Scene& scene, ProjectPanel& project)
     catch (const std::exception& e) { controllerError=e.what(); }
 }
 
-void AnimationEditor::TransitionInspector(GameObject& o)
+bool AnimationEditor::TransitionInspector(GameObject& o)
 {
+    if (tab!=Tab::States || owner!=o.id || !Animated(&o) || simulate ||
+        graph.edge<0 || graph.edge>=int(o.animator->transitions.size())) return false;
+    if (focusTransition) { ImGui::SetScrollY(0); focusTransition=false; }
     auto& a=*o.animator;
     auto& t=a.transitions[graph.edge];
-    ImGui::SeparatorText("Transition");
-    ImGui::TextWrapped("%s  ->  %s",a.clips[t.from].name.c_str(),a.clips[t.to].name.c_str());
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##rule",t.parameter<0 ? "On finish" : a.parameters[t.parameter].name.c_str()))
+    ImGui::PushID(graph.edge);
+    if (ImGui::SmallButton("< Back")) graph.edge=-1;
+    ImGui::SameLine();
+    ImGui::TextDisabled("Transition");
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-30));
+    if (ImGui::SmallButton("...")) ImGui::OpenPopup("Transition actions");
+    ImGui::SetItemTooltip("Transition actions");
+    bool removeTransition=false;
+    if (ImGui::BeginPopup("Transition actions"))
     {
-        for (int i=-1;i<int(a.parameters.size());++i)
+        removeTransition=ImGui::MenuItem("Remove transition");
+        ImGui::EndPopup();
+    }
+    const bool any=t.from==Transition::AnyState;
+    ImGui::Spacing();
+    ImGui::TextWrapped("%s  ->  %s",any ? "Any State" : a.clips[t.from].name.c_str(),a.clips[t.to].name.c_str());
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Blend time");
+    if (ImGui::GetContentRegionAvail().x>165) ImGui::SameLine(0,12);
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::DragFloat("##blend",&t.blend,.01f,0,60,"%.2f s",ImGuiSliderFlags_AlwaysClamp))
+        Mark(o);
+    ImGui::SeparatorText("Play when");
+    if (t.conditions.empty()) ImGui::TextWrapped("%s",any ? "Add a condition to enable this transition." : "The current clip ends.");
+    for (int i=0; i<int(t.conditions.size()); ++i)
+    {
+        ImGui::PushID(i);
+        auto& c=t.conditions[i];
+        if (i) ImGui::SeparatorText("AND");
+        int parameter=c.parameter;
+        const float width=ImGui::GetContentRegionAvail().x;
+        const float gap=ImGui::GetStyle().ItemSpacing.x;
+        const float available=width-ImGui::GetFrameHeight()-5-gap;
+        const bool inlineBool=a.parameters[parameter].type==ParameterType::Bool && width>=190;
+        if (Choose("##parameter",parameter,a.parameters,available-(inlineBool ? 78+gap : 0)))
+        {
+            c=Condition{parameter};
+            Mark(o);
+        }
+        auto type=a.parameters[c.parameter].type;
+        const bool paired=inlineBool && type==ParameterType::Bool;
+        ImGui::SameLine();
+        bool remove=!paired && Tool(Symbol::Delete,"Remove condition");
+        if (type==ParameterType::Bool)
+        {
+            int index=(c.threshold!=0) != (c.comparison==Comparison::NotEqual);
+            const char* values[]={"False","True"};
+            ImGui::SetNextItemWidth(paired ? 78 : -1);
+            if (ImGui::Combo("##bool",&index,values,2))
+            {
+                c.comparison=Comparison::Equal;
+                c.threshold=float(index);
+                Mark(o);
+            }
+        }
+        else if (type!=ParameterType::Trigger)
+        {
+            const char* ops[]={"Equals","Not equal","Greater","Less"};
+            int op=int(c.comparison);
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x-93);
+            if (ImGui::Combo("##op",&op,ops,4))
+            {
+                c.comparison=Comparison(op);
+                Mark(o);
+            }
+            ImGui::SameLine();
+            float before=c.threshold;
+            ImGui::SetNextItemWidth(85);
+            ParameterValue(type,c.threshold);
+            if (before!=c.threshold) Mark(o);
+        }
+        if (paired)
+        {
+            ImGui::SameLine();
+            remove=Tool(Symbol::Delete,"Remove condition");
+        }
+        ImGui::PopID();
+        ImGui::Spacing();
+        if (remove)
+        {
+            t.conditions.erase(t.conditions.begin()+i);
+            Mark(o);
+            break;
+        }
+    }
+    if (ImGui::Button("+ Add condition",{-1,0})) ImGui::OpenPopup("Choose parameter");
+    if (ImGui::BeginPopup("Choose parameter"))
+    {
+        for (int i=0;i<int(a.parameters.size());++i)
         {
             ImGui::PushID(i);
-            if (ImGui::Selectable(i<0 ? "On finish" : a.parameters[i].name.c_str(),i==t.parameter))
+            if (ImGui::MenuItem(a.parameters[i].name.c_str(),ParameterTypes[int(a.parameters[i].type)]))
             {
-                t.parameter=i;
-                t.comparison=Comparison::Equal;
-                t.threshold=1;
+                t.conditions.push_back({i});
                 Mark(o);
             }
             ImGui::PopID();
         }
-        ImGui::EndCombo();
-    }
-    if (t.parameter>=0)
-    {
-        auto type=a.parameters[t.parameter].type;
-        if (type==ParameterType::Trigger) ImGui::TextDisabled("On trigger");
-        else
+        if (!a.parameters.empty()) ImGui::Separator();
+        if (ImGui::MenuItem("+ New parameter"))
         {
-            const char* ops[]={"==","!=",">","<"};
-            int op=int(t.comparison);
-            ImGui::SetNextItemWidth(68);
-            if (ImGui::Combo("##op",&op,ops,type==ParameterType::Bool ? 2 : 4))
-            {
-                t.comparison=Comparison(op);
-                Mark(o);
-            }
-            ImGui::SameLine();
-            float before=t.threshold;
-            ParameterValue(type,t.threshold);
-            if (before!=t.threshold) Mark(o);
+            showParameters=true;
+            addingParameter=createCondition=true;
         }
+        ImGui::EndPopup();
     }
-    if (ImGui::Button("Remove transition"))
+    if (removeTransition && graph.edge>=0)
     {
         a.transitions.erase(a.transitions.begin()+graph.edge);
         graph.edge=-1;
         Mark(o);
     }
+    if (!controllerError.empty()) ImGui::TextWrapped("%s",controllerError.c_str());
+    ImGui::PopID();
+    return true;
 }
 
 void AnimationEditor::Inspector(GameObject& o, Scene& scene, ProjectPanel& project, bool& dirty)
@@ -457,9 +463,6 @@ void AnimationEditor::Inspector(GameObject& o, Scene& scene, ProjectPanel& proje
     }
     if (player.state>=int(a.clips.size())) return;
     ImGui::BeginDisabled(simulate);
-    if (tab==Tab::States && graph.edge>=0 && graph.edge<int(a.transitions.size()))
-        TransitionInspector(o);
-    else
     {
         auto& state=a.clips[player.state];
         ImGui::SeparatorText("State");
@@ -500,10 +503,68 @@ void AnimationEditor::Inspector(GameObject& o, Scene& scene, ProjectPanel& proje
 }
 
 
+void AnimationEditor::RestoreChildren(bool& dirty)
+{
+    for (const auto& [id,pose] : childOriginals)
+        if (auto* node=world.Find(id); node && node->transform)
+        {
+            pose.Apply(*node);
+            dirty=true;
+        }
+    childOriginals.clear();
+}
+
+void AnimationEditor::RememberTarget(GameObject& root)
+{
+    if (!original) original=TransformKey::Read(root);
+    if (auto* item=world.Find(editTarget); item && item!=&root && item->HasAncestor(&root))
+        childOriginals.try_emplace(item->id,TransformKey::Read(*item));
+}
+
+void AnimationEditor::PrepareRows(GameObject& root,const AnimationClip& clip)
+{
+    targets.clear();
+    if (editTarget!=root.id || !clip.children.empty()) targets=AnimationPaths(world,root);
+    timeline.rows.clear();
+    timeline.rows.push_back({"",root.name,root.id});
+    std::string selected;
+    for (const auto& [path,id] : targets)
+    {
+        if (id==editTarget) selected=path;
+        if (id==editTarget || clip.children.count(path))
+            timeline.rows.push_back({path,path,id});
+    }
+    for (const auto& [path,keys] : clip.children)
+        if (!targets.count(path) && !keys.empty())
+            timeline.rows.push_back({path,"Missing  "+path,0});
+    if (timeline.current!=selected)
+    {
+        timeline.current=selected;
+        timeline.selection.clear();
+        timeline.drag=-1;
+        timeline.revealRow=true;
+    }
+}
+
+void AnimationEditor::InsertKey(GameObject& root,AnimationClip& clip,bool automatic)
+{
+    auto* node=world.Find(editTarget);
+    if (!node || !node->HasTransform() || (node!=&root && !node->HasAncestor(&root))) return;
+    if (node!=&root && timeline.current.empty()) return;
+    RememberTarget(root);
+    auto& keys=clip.Keys(timeline.current);
+    const int frame=int(player.frame);
+    if (automatic && frame>0 && keys.empty())
+        keys.emplace(0,node==&root ? *original : childOriginals.at(node->id));
+    keys[frame]=TransformKey::Read(*node);
+    timeline.selection={{frame,false,timeline.current}};
+}
+
 void AnimationEditor::Stop(GameObject& o, bool& dirty)
 {
     if (simulate && o.animator) o.animator->parameters=previewDefaults;
     previewDefaults.clear();
+    RestoreChildren(dirty);
     if (original && o.transform)
     {
         original->Apply(o);
@@ -513,12 +574,14 @@ void AnimationEditor::Stop(GameObject& o, bool& dirty)
     original.reset();
     playing = simulate = false;
     player = AnimationPlayer{player.state};
-    dragFrame = -1;
+    timeline.selection.clear();
+    timeline.drag = -1;
 }
 
 void AnimationEditor::Restore(Scene& scene, bool& dirty)
 {
     if (auto* previous = scene.Find(owner)) Stop(*previous,dirty);
+    else RestoreChildren(dirty);
     recording = pendingKey = false;
     original.reset();
     playing = simulate = false;
@@ -539,6 +602,7 @@ void AnimationEditor::ResetForHistory(Scene& scene, bool& dirty)
 void AnimationEditor::Select(GameObject& o, int index, bool& dirty)
 {
     Stop(o,dirty);
+    timeline.Reset();
     player.state = index;
     eventName[0] = 0;
 }
@@ -546,11 +610,36 @@ void AnimationEditor::Select(GameObject& o, int index, bool& dirty)
 void AnimationEditor::Seek(GameObject& o, int frame, bool& dirty)
 {
     playing = simulate = false;
-    if (!original) original = TransformKey::Read(o);
+    RememberTarget(o);
     auto& clip = o.animator->clips[player.state];
-    player.frame = std::clamp(frame,0,clip.end);
+    player.frame = std::clamp(frame,0,AnimationClip::MaxFrame);
     player.started = false;
-    dirty |= clip.Sample(o,player.frame);
+    if (clip.keys.empty())
+    {
+        original->Apply(o);
+        dirty=true;
+    }
+    else dirty |= clip.Sample(o,player.frame);
+    if (!clip.children.empty() || !childOriginals.empty())
+    {
+        targets=AnimationPaths(world,o);
+        for (const auto& [path,id] : targets)
+        {
+            const auto& keys=clip.ReadKeys(path);
+            if (keys.empty())
+            {
+                if (auto saved=childOriginals.find(id); saved!=childOriginals.end())
+                {
+                    saved->second.Apply(*world.Find(id));
+                    dirty=true;
+                }
+                continue;
+            }
+            auto* child=world.Find(id);
+            childOriginals.try_emplace(id,TransformKey::Read(*child));
+            dirty |= AnimationClip::SampleTrack(keys,*child,player.frame);
+        }
+    }
 }
 
 void AnimationEditor::Start(GameObject& o, bool machine, bool& dirty)
@@ -563,7 +652,10 @@ void AnimationEditor::Start(GameObject& o, bool machine, bool& dirty)
     }
     if (!original) original = TransformKey::Read(o);
     auto& clip = o.animator->clips[player.state];
-    if (player.frame >= clip.end) player = AnimationPlayer{player.state};
+    if (player.frame >= clip.LastMarker()) player = AnimationPlayer{player.state};
+    player.Bind(world,o,childOriginals);
+    for (const auto& [path,child] : player.children)
+        childOriginals.try_emplace(child.id,child.rest);
     playing = true;
     simulate = machine;
 }
@@ -593,13 +685,24 @@ void AnimationEditor::Attach(GameObject& o, ProjectPanel& project, AnimationClip
         AnimationState node(std::move(clip));
         if (index)
         {
+            // Grow the grid in both directions while respecting manually moved states.
+            const int rows = std::max(2,int(std::sqrt(float(index)/2)));
+            std::set<std::pair<int,int>> occupied;
+            for (const auto& other : clips)
+            {
+                int col=int(std::floor(other.x/220.f)), row=int(std::floor(other.y/94.f+.5f));
+                for (int x=col; x<=col+1; ++x)
+                    for (int y=row; y<=row+1; ++y)
+                        if (std::abs(x*220.f-other.x)<160 && std::abs(y*94.f-47.f-other.y)<52)
+                            occupied.emplace(x,y);
+            }
             for (int slot=0;;++slot)
             {
-                node.x=220.f*(1+slot/2);
-                node.y=94.f*(slot%2)-47.f;
-                if (std::none_of(clips.begin(),clips.end(),[&](const AnimationState& other){
-                    return std::abs(other.x-node.x)<160 && std::abs(other.y-node.y)<52;
-                })) break;
+                const int x=1+slot/rows, y=slot%rows-(rows-2)/2;
+                if (occupied.count({x,y})) continue;
+                node.x=220.f*x;
+                node.y=94.f*y-47.f;
+                break;
             }
         }
         clips.push_back(std::move(node));
@@ -667,6 +770,7 @@ void AnimationEditor::Timeline(GameObject& o, ProjectPanel& project, bool& dirty
     if (create) Attach(o,project,{},Pick(project),dirty);
     if (!o.animator || o.animator->clips.empty()) return;
     auto& c = o.animator->clips[player.state];
+    PrepareRows(o,c);
     if (!empty) ImGui::SameLine(0,12);
     if (Tool(Symbol::Record,"Auto-key transform edits on the current frame",recording ? "Recording" : "Record",recording))
     {
@@ -674,15 +778,18 @@ void AnimationEditor::Timeline(GameObject& o, ProjectPanel& project, bool& dirty
         if (recording)
         {
             playing = false;
-            if (!original) original = TransformKey::Read(o);
+            RememberTarget(o);
             player.frame = int(player.frame);
         }
     }
     ImGui::SameLine();
+    const auto& trackKeys=c.ReadKeys(timeline.current);
     if (Tool(Symbol::Previous,"Previous key"))
     {
-        auto it = c.keys.lower_bound(int(player.frame));
-        Seek(o,it == c.keys.begin() ? 0 : std::prev(it)->first,dirty);
+        auto it = trackKeys.lower_bound(int(player.frame));
+        timeline.reveal = true;
+        timeline.selection.clear();
+        Seek(o,it == trackKeys.begin() ? 0 : std::prev(it)->first,dirty);
     }
     ImGui::SameLine();
     if (Tool(playing ? Symbol::Pause : Symbol::Play,playing ? "Pause" : "Play", "",playing))
@@ -695,52 +802,54 @@ void AnimationEditor::Timeline(GameObject& o, ProjectPanel& project, bool& dirty
     ImGui::SameLine();
     if (Tool(Symbol::Next,"Next key"))
     {
-        auto it = c.keys.upper_bound(int(player.frame));
-        Seek(o,it == c.keys.end() ? c.end : it->first,dirty);
+        auto it = trackKeys.upper_bound(int(player.frame));
+        timeline.reveal = true;
+        timeline.selection.clear();
+        Seek(o,it == trackKeys.end() ? c.LastMarker() : it->first,dirty);
     }
-    if (ImGui::GetContentRegionAvail().x > 765) ImGui::SameLine(0,14);
+    if (ImGui::GetWindowWidth() > 645) ImGui::SameLine(0,14);
     int frame = int(player.frame);
-    ImGui::SetNextItemWidth(58);
-    if (ImGui::InputInt("Frame",&frame,0)) Seek(o,frame,dirty);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Frame");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(58);
-    if (ImGui::InputInt("End",&c.end,0))
+    ImGui::SetNextItemWidth(64);
+    if (ImGui::InputInt("##frame",&frame,0))
     {
-        c.end = std::clamp(c.end,std::max(1,c.LastMarker()),AnimationClip::MaxFrame);
-        if (player.frame > c.end) Seek(o,c.end,dirty);
-        save = true;
+        timeline.reveal = true;
+        timeline.selection.clear();
+        Seek(o,frame,dirty);
     }
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(42);
-    if (ImGui::InputInt("FPS",&c.fps,0))
+    ImGui::Text("%.3f / %.3f s",player.frame/c.fps,double(c.LastMarker())/c.fps);
+    if (ImGui::GetWindowWidth()>720 || ImGui::GetWindowWidth()<=645)
     {
-        c.fps = std::clamp(c.fps,1,120);
-        save = true;
+        ImGui::SameLine();
+        if (ImGui::Button("Fit")) timeline.fit = true;
     }
-    ImGui::SameLine();
-    save |= ImGui::Checkbox("Loop",&c.loop);
-    int seek = Ruler(c,player.frame,dragFrame,dragEvent,save);
+    int seek = timeline.Draw(c,player.frame,playing,save);
+    if (timeline.selectObject) editTarget=timeline.selectObject;
     if (seek >= 0) Seek(o,seek,dirty);
     frame = int(player.frame);
     ImGui::BeginDisabled(playing);
-    const bool keyed = c.keys.count(frame);
+    const bool keyed = c.ReadKeys(timeline.current).count(frame);
     bool insert = ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_I,false);
     if (Tool(Symbol::Key,"Insert or update keyframe (I)",keyed ? "Update Key" : "Add Key") || (!playing && insert))
     {
-        c.keys[frame] = TransformKey::Read(o);
+        InsertKey(o,c,false);
         save = true;
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(!keyed);
-    if (Tool(Symbol::Delete,"Delete keyframe"))
+    ImGui::BeginDisabled(!keyed && timeline.selection.empty());
+    if (Tool(Symbol::Delete,"Delete selected keys or events (Delete)"))
     {
-        c.keys.erase(frame);
-        save = true;
+        if (timeline.selection.empty()) timeline.selection.insert({frame,false,timeline.current});
+        save |= timeline.Erase(c);
+        Seek(o,frame,dirty);
     }
     ImGui::EndDisabled();
     ImGui::SameLine(0,12);
     auto event = c.events.find(frame);
-    if (Tool(Symbol::Event,"Add or edit event",event == c.events.end() ? "Add Event" : "Edit Event"))
+    if (Tool(Symbol::Event,"Add or edit event",event == c.events.end() ? "Add Event" : "Edit Event") || timeline.editEvent)
     {
         std::snprintf(eventName,sizeof(eventName),"%s",event == c.events.end() ? "" : event->second.c_str());
         ImGui::OpenPopup("Event");
@@ -754,6 +863,7 @@ void AnimationEditor::Timeline(GameObject& o, ProjectPanel& project, bool& dirty
         if ((ImGui::Button("Apply") || enter) && eventName[0])
         {
             c.events[frame] = eventName;
+            timeline.selection = {{frame,true}};
             save = true;
             ImGui::CloseCurrentPopup();
         }
@@ -764,6 +874,7 @@ void AnimationEditor::Timeline(GameObject& o, ProjectPanel& project, bool& dirty
             if (ImGui::Button("Delete Event"))
             {
                 c.events.erase(event);
+                timeline.selection.erase({frame,true});
                 save = true;
                 ImGui::CloseCurrentPopup();
             }
@@ -771,11 +882,23 @@ void AnimationEditor::Timeline(GameObject& o, ProjectPanel& project, bool& dirty
         ImGui::EndPopup();
     }
     ImGui::EndDisabled();
-    ImGui::SameLine(0,12);
-    ImGui::AlignTextToFramePadding();
-    if (player.eventCount) ImGui::TextDisabled("Last event   %s",player.lastEvent.c_str());
-    else if (c.events.count(frame)) ImGui::TextDisabled("%s",c.events.at(frame).c_str());
-    else ImGui::TextDisabled("%zu keys   %zu events",c.keys.size(),c.events.size());
+    ImGui::SameLine(0,16);
+    save |= ImGui::Checkbox("Loop",&c.loop);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(46);
+    if (ImGui::InputInt("FPS",&c.fps,0))
+    {
+        c.fps = std::clamp(c.fps,1,120);
+        timeline.reveal = true;
+        save = true;
+    }
+    if (ImGui::GetWindowWidth()>580)
+    {
+        ImGui::SameLine(0,16);
+        if (player.eventCount) ImGui::TextDisabled("%s",player.lastEvent.c_str());
+        else if (c.events.count(frame)) ImGui::TextDisabled("%s",c.events.at(frame).c_str());
+        else if (!timeline.selection.empty()) ImGui::TextDisabled("%zu selected",timeline.selection.size());
+    }
     if (save) Save(c,project);
 }
 
@@ -783,15 +906,10 @@ namespace
 {
 void ParameterValue(ParameterType type, float& value)
 {
-    ImGui::SetNextItemWidth(85);
     if (type == ParameterType::Bool)
     {
         bool on = value != 0;
         if (ImGui::Checkbox("##value",&on)) value = on;
-    }
-    else if (type == ParameterType::Trigger)
-    {
-        if (ImGui::Button(value ? "Reset" : "Fire")) value = !value;
     }
     else if (type == ParameterType::Int)
     {
@@ -851,25 +969,39 @@ void AnimationEditor::Parameters(GameObject& o)
 {
     auto& a=*o.animator;
     auto& params=a.parameters;
-    static const char* types[]={"Bool","Int","Float","Trigger"};
+    const auto& types=ParameterTypes;
     ImGui::BeginDisabled(simulate);
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x-116);
-    ImGui::InputTextWithHint("##param","Name",paramName,sizeof(paramName));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(76);
-    ImGui::Combo("##type",&paramType,types,4);
-    ImGui::SameLine();
-    bool duplicate=std::any_of(params.begin(),params.end(),[&](auto& p){return p.name==paramName;});
-    ImGui::BeginDisabled(!paramName[0] || duplicate);
-    if (ImGui::Button("+",{26,0}))
+    if (ImGui::Button("+ Parameter",{-1,0}) || addingParameter)
     {
-        params.push_back({paramName,ParameterType(paramType)});
-        paramName[0]=0;
-        Mark(o);
+        ImGui::OpenPopup("New parameter");
+        addingParameter=false;
     }
+    if (ImGui::BeginPopup("New parameter"))
+    {
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(175);
+        bool enter=ImGui::InputTextWithHint("##param","Name",paramName,sizeof(paramName),ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SetNextItemWidth(175);
+        ImGui::Combo("##type",&paramType,types,4);
+        bool duplicate=std::any_of(params.begin(),params.end(),[&](auto& p){return p.name==paramName;});
+        if (duplicate) ImGui::TextDisabled("Name already used");
+        bool valid=paramName[0] && !duplicate && params.size()<1024;
+        ImGui::BeginDisabled(!valid);
+        if ((ImGui::Button("Add",{-1,0}) || enter) && valid)
+        {
+            params.push_back({paramName,ParameterType(paramType)});
+            if (createCondition && graph.edge>=0 && graph.edge<int(a.transitions.size()))
+                a.transitions[graph.edge].conditions.push_back({int(params.size())-1});
+            paramName[0]=0;
+            Mark(o);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+    else createCondition=false;
     ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    ImGui::Separator();
+    if (params.empty()) ImGui::TextWrapped("Use State triggers to play animations by name.");
     for (int i=0; i<int(params.size()); ++i)
     {
         auto& p=params[i];
@@ -878,14 +1010,29 @@ void AnimationEditor::Parameters(GameObject& o)
         const float width=ImGui::GetContentRegionAvail().x;
         ImGui::AlignTextToFramePadding();
         auto left=ImGui::GetCursorScreenPos();
-        ImGui::PushClipRect(left,{left.x+width-128,left.y+ImGui::GetFrameHeight()},true);
+        ImGui::PushClipRect(left,{left.x+width-142,left.y+ImGui::GetFrameHeight()},true);
         ImGui::TextUnformatted(p.name.c_str());
         ImGui::PopClipRect();
         ImGui::SetItemTooltip("%s (%s)",p.name.c_str(),types[int(p.type)]);
         ImGui::SameLine();
-        ImGui::SetCursorPosX(start+width-124);
+        ImGui::SetCursorPosX(start+width-140);
+        ImGui::TextDisabled("%s",types[int(p.type)]);
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(start+width-86);
         auto before=p.value;
-        ParameterValue(p.type,p.value);
+        if (p.type==ParameterType::Trigger)
+        {
+            ImGui::BeginDisabled(!simulate);
+            if (ImGui::Button(p.value ? "Reset" : "Fire")) p.value=!p.value;
+            ImGui::SetItemTooltip("Fire during Preview");
+            ImGui::EndDisabled();
+        }
+        else
+        {
+            ImGui::PushItemWidth(52);
+            ParameterValue(p.type,p.value);
+            ImGui::PopItemWidth();
+        }
         if (!simulate && before!=p.value && p.type!=ParameterType::Trigger) Mark(o);
         ImGui::SameLine();
         ImGui::SetCursorPosX(start+width-30);
@@ -919,30 +1066,75 @@ void AnimationEditor::States(GameObject& o, ProjectPanel& project, bool& dirty)
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(playing);
-    if (ImGui::Button("+ Clip"))
+    if (ImGui::Button("+ State")) ImGui::OpenPopup("Add state");
+    if (ImGui::BeginPopup("Add state"))
     {
-        try { Attach(o,project,{},Pick(project),dirty); }
+        try
+        {
+            if (ImGui::MenuItem("Existing animation...")) drop=Pick(project,true);
+            if (ImGui::MenuItem("Create animation...")) Attach(o,project,{},Pick(project),dirty);
+        }
         catch (const std::exception& e) { controllerError=e.what(); }
+        ImGui::EndPopup();
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Edit clip")) tab=Tab::Animation;
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Fit")) graph.fit=true;
-    if (a.controller && ImGui::GetContentRegionAvail().x>650)
+    ImGui::BeginDisabled(playing);
+    if (ImGui::Button("State triggers")) ImGui::OpenPopup("State triggers");
+    ImGui::SetItemTooltip("Create a Trigger and an Any State transition for each animation");
+    bool skipped=false;
+    if (ImGui::BeginPopup("State triggers"))
     {
-        ImGui::SameLine(0,14);
-        ImGui::TextDisabled("%s",a.controller->filename().u8string().c_str());
+        ImGui::TextDisabled("Play from any state by name");
+        bool all=ImGui::MenuItem("Create for all states");
+        bool single=ImGui::MenuItem("Create for selected state");
+        if (all || single)
+        {
+            for (int i=0;i<int(a.clips.size());++i)
+            {
+                if (!all && i!=player.state) continue;
+                int id=a.AddStateTrigger(i);
+                if (id<0) skipped=true;
+                else if (i==player.state) graph.edge=id;
+            }
+            showParameters=graph.fit=focusTransition=true;
+            timeline.selectObject=o.id;
+            Mark(o);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (skipped) ImGui::OpenPopup("Skipped states");
+    if (ImGui::BeginPopup("Skipped states"))
+    {
+        ImGui::TextUnformatted("Some triggers could not be created.");
+        ImGui::TextDisabled("Use unique state names up to 63 bytes.");
+        ImGui::TextDisabled("Check parameter types and the 1024 parameter limit.");
+        if (ImGui::Button("OK")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    if (ImGui::Button("Fit")) graph.fit=true;
+    if (ImGui::GetWindowWidth()>630)
+    {
+        ImGui::SameLine(0,12);
+        ImGui::TextDisabled("%s  %s",simulate ? "Playing" : "Default",a.clips[simulate ? player.state : a.entry].name.c_str());
     }
     if (showParameters)
     {
-        ImGui::BeginChild("Parameters",{226,0});
+        ImGui::BeginChild("Parameters",{248,0});
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{5,2});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4,2});
         Parameters(o);
+        ImGui::PopStyleVar(2);
         ImGui::EndChild();
         ImGui::SameLine();
     }
+    const int previousEdge=graph.edge;
     auto action=graph.Draw(a,player.state,simulate,player.frame);
+    if (graph.edge>=0 && graph.edge!=previousEdge) focusTransition=true;
     if (action.select>=0) Select(o,action.select,dirty);
+    if (action.select>=0 || (graph.edge>=0 && graph.edge!=previousEdge)) timeline.selectObject=o.id;
     if (action.edit) tab=Tab::Animation;
     if (action.remove>=0)
     {
@@ -959,6 +1151,19 @@ void AnimationEditor::States(GameObject& o, ProjectPanel& project, bool& dirty)
 
 void AnimationEditor::Draw(Scene& scene, GameObject* selected, ProjectPanel& project, float dt, bool& dirty)
 {
+    // The hierarchy selection chooses the track, while the Animator owns the clip.
+    editTarget=selected ? selected->id : 0;
+    if (selected && !selected->ui)
+    {
+        auto* previous=scene.Find(owner);
+        if ((playing || recording) && selected->HasAncestor(previous) && Animated(previous))
+            selected=previous;
+        else if (!selected->animator)
+        {
+            for (auto* ancestor=selected->parent; ancestor; ancestor=ancestor->parent)
+                if (Animated(ancestor)) { selected=ancestor; break; }
+        }
+    }
     if (tab==Tab::States && !Animated(selected)) tab=Tab::Animation;
     Tabs(project,Animated(selected));
     if (selected && selected->ui) selected = nullptr;
@@ -966,6 +1171,7 @@ void AnimationEditor::Draw(Scene& scene, GameObject* selected, ProjectPanel& pro
     {
         Restore(scene,dirty);
         owner = selected ? selected->id : 0;
+        timeline.Reset();
         graph={};
         controllerError.clear();
         player = AnimationPlayer{};
@@ -988,7 +1194,7 @@ void AnimationEditor::Draw(Scene& scene, GameObject* selected, ProjectPanel& pro
         }
         catch (const std::exception& e) { if (owner == loadingFor) status = e.what(); }
     }
-    bool usable = selected && selected->HasTransform() && selected->Enabled(Component::Animator);
+    bool usable = selected && selected->ActiveInHierarchy() && selected->HasTransform() && selected->Enabled(Component::Animator);
     if (selected && (!usable || !selected->animator || player.state >= int(selected->animator->clips.size())))
     {
         if (original || playing) Stop(*selected,dirty);
@@ -1012,26 +1218,27 @@ void AnimationEditor::Draw(Scene& scene, GameObject* selected, ProjectPanel& pro
     {
         dirty |= player.Advance(*selected,dt,simulate);
         auto& clip = selected->animator->clips[player.state];
-        if (!clip.loop && player.frame >= clip.end && !simulate) playing = false;
+        if ((!clip.loop || !clip.LastMarker()) && player.frame >= clip.LastMarker() && !simulate) playing = false;
     }
 
-    ImGui::BeginChild(tab == Tab::Animation ? "Timeline" : "StateMachine");
+    ImGui::BeginChild(tab == Tab::Animation ? "Timeline" : "StateMachine",{0,0},0,ImGuiWindowFlags_NoScrollWithMouse);
     if (!usable)
     {
         drop.clear();
-        ImGui::TextDisabled("%s",selected ? "Enable Transform and Animator in the Inspector." : "Select a 3D object.");
+        ImGui::TextDisabled("%s",selected ? "Enable the object, Transform and Animator to preview." : "Select a 3D object.");
     }
     else if (tab == Tab::Animation)
     {
         try
         {
+            if (recording) RememberTarget(*selected);
             // Write once per gesture. Seeking and preview sampling never mark an edit.
             if (pendingKey && recording && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::GetIO().WantTextInput)
             {
                 pendingKey = false;
                 auto& clip = selected->animator->clips[player.state];
-                if (clip.keys.empty() && player.frame > 0) clip.keys.emplace(0,*original);
-                clip.keys[int(player.frame)] = TransformKey::Read(*selected);
+                PrepareRows(*selected,clip);
+                InsertKey(*selected,clip,true);
                 Save(clip,project);
             }
             if (!status.empty() && status.rfind("Saved ",0) != 0 && status.rfind("Opened ",0) != 0 &&

@@ -46,6 +46,7 @@ add_executable(MyEngine
     src/editor/AssetPreviews.cpp
     src/editor/CanvasEditor.cpp
     src/editor/AnimationEditor.cpp
+    src/editor/AnimationTimeline.cpp
     src/editor/AnimatorGraph.cpp
     src/editor/ComponentInspector.cpp
     ${GAMEPLAY_SOURCES}

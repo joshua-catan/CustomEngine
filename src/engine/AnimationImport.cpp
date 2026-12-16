@@ -46,7 +46,7 @@ AnimationClip AnimationImport::Track::Bake(const TransformKey& fallback) const
     double length = animation->mDuration * clip.fps / rate;
     if (!std::isfinite(length) || length < 0 || length > AnimationClip::MaxFrame)
         throw std::runtime_error("Invalid or too long animation track.");
-    clip.end = std::max(1, int(std::ceil(length)));
+    const int lastFrame = std::max(1, int(std::ceil(length)));
     auto mix = [](aiVector3D a, aiVector3D b, float t) { return a + (b-a)*t; };
     auto slerp = [](aiQuaternion a, aiQuaternion b, float t) {
         aiQuaternion result;
@@ -55,7 +55,7 @@ AnimationClip AnimationImport::Track::Bake(const TransformKey& fallback) const
         return result;
     };
     auto& n = *channel;
-    for (int f = 0; f <= clip.end; ++f)
+    for (int f = 0; f <= lastFrame; ++f)
     {
         const double t = f * rate / clip.fps;
         auto k = fallback;

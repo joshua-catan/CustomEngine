@@ -2,6 +2,7 @@
 
 #include "engine/Model.h"
 #include "AssetPreviews.h"
+#include "SelectionBox.h"
 #include <unordered_map>
 #include <deque>
 #include <future>
@@ -73,6 +74,7 @@ private:
     std::vector<std::weak_ptr<std::filesystem::path>> references;
     std::filesystem::path contextItem, renameItem, anchor;
     std::set<std::filesystem::path> selection;
+    SelectionBox<decltype(selection)> selectionBox;
     using AssetRef = std::shared_ptr<std::filesystem::path>;
     std::vector<AssetRef> clipboard;
     bool cut = false;

@@ -7,8 +7,8 @@
 
 namespace
 {
-constexpr const char* names[] = {"GameObject","Transform","Image","Text"};
-constexpr const char* members[] = {"object","transform","image","text"};
+constexpr const char* names[] = {"GameObject","Transform","Image","Text","Animation"};
+constexpr const char* members[] = {"object","transform","image","text","animation"};
 
 struct Token
 {
@@ -77,6 +77,7 @@ bool AcceptsScriptField(ScriptType type, const GameObject& object)
 {
     switch (type)
     {
+    case ScriptType::Animation: return object.animator.has_value();
     case ScriptType::GameObject: return true;
     case ScriptType::Transform: return object.transform;
     case ScriptType::Image: return object.ui && object.kind == ObjectKind::Image;
@@ -127,7 +128,8 @@ ScriptSource ReadScript(const std::filesystem::path& path)
         if (!exposed && !shorthand) continue;
         size_t j = i + shorthand;
         size_t type = 0;
-        while (type < std::size(names) && word(j) != names[type]) ++type;
+        const auto fieldType = word(j) == "animation" ? "Animation" : word(j);
+        while (type < std::size(names) && fieldType != names[type]) ++type;
         if (type == std::size(names)) continue;
         ++j;
         const bool pointer = word(j) == "*";

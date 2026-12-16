@@ -1,6 +1,7 @@
 #define GLM_ENABLE_EXPERIMENTAL
 #include "editor/TransformSelection.h"
 #include "editor/SnapMove.h"
+#include "editor/SelectionBox.h"
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -34,7 +35,7 @@ namespace
 Scene scene;
 CanvasEditor canvas;
 SceneHistory history;
-AnimationEditor animation(history);
+AnimationEditor animation(history,scene);
 GameWindow game;
 Scene pendingPlayScene;
 ProjectPanel project(std::filesystem::u8path(ENGINE_ASSETS_DIR));
@@ -87,6 +88,27 @@ void SelectObject(GameObject* object, bool toggle = false, bool range = false)
     renameId = 0;
     focusName = false;
     sceneDirty = true;
+}
+
+using ObjectBox = SelectionBox<std::unordered_set<int>>;
+
+void BeginObjectBox(ObjectBox& box)
+{
+    std::unordered_set<int> ids;
+    for (auto* object : hierarchy.selected) ids.insert(object->id);
+    box.Begin(ids);
+}
+
+void ApplyObjectBox(const std::unordered_set<int>& ids)
+{
+    std::unordered_set<GameObject*> next;
+    GameObject* last = nullptr;
+    for (const auto& object : scene.GetObjects())
+        if (ids.count(object->id)) next.insert(last = object.get());
+    if (next == hierarchy.selected) return;
+    SelectObject(nullptr);
+    hierarchy.selected = std::move(next);
+    hierarchy.active = hierarchy.anchor = last;
 }
 
 void DeleteSelected()
@@ -153,11 +175,17 @@ void DuplicateSelected()
     std::unordered_map<GameObject*, GameObject*> copies;
     for (auto* source : originals)
     {
-        const std::string base = source->name.substr(0, 231) + " Copy";
-        std::string name = base;
-        for (int suffix = 2; !names.insert(name).second; ++suffix)
-            name = base + " " + std::to_string(suffix);
+        // Child animation tracks bind by name relative to the copied root.
+        std::string name = source->name;
+        if (!hierarchy.Covered(source->parent))
+        {
+            const std::string base = source->name.substr(0, 231) + " Copy";
+            name = base;
+            for (int suffix = 2; !names.insert(name).second; ++suffix)
+                name = base + " " + std::to_string(suffix);
+        }
         GameObject* copy = scene.CreateObject(name);
+        copy->activeSelf = source->activeSelf;
         copy->kind = source->kind;
         copy->ui = source->ui;
         copy->light = source->light;
@@ -249,7 +277,7 @@ bool DrawNameField(GameObject& object, bool focus)
 
 void CommitSceneEdit()
 {
-    history.Commit(scene, hierarchy, animation.PreviewOwner(), animation.OriginalPose());
+    history.Commit(scene, hierarchy, animation.PreviewOwner(), animation.OriginalPose(), animation.ChildPoses());
 }
 
 void StepHistory(bool redo)
@@ -279,7 +307,7 @@ void HandleObjectShortcuts()
         StepHistory(io.KeyShift || ImGui::IsKeyPressed(ImGuiKey_Y, false));
         return;
     }
-    if (!selectedObject || animation.GraphFocused()) return;
+    if (!selectedObject || animation.EditingKeysOrGraph()) return;
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false))
         DuplicateSelected();
     else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false))
@@ -850,6 +878,8 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
     std::filesystem::path dropped;
     GameObject* dropParent = nullptr;
     ImGui::BeginChild("Scene objects");
+    static ObjectBox rowBox;
+    bool overRow = false;
     hierarchy.Refresh(scene);
     const auto& rows = hierarchy.rows;
     if (rows.empty())
@@ -926,6 +956,7 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
                 ImGui::PopID();
                 continue;
             }
+            overRow |= ImGui::IsItemHovered();
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
             {
                 clickedRow = object->id;
@@ -943,13 +974,17 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
             }
             draw->PushClipRect(start, end, true);
             const char* label = object->name.empty() ? "Unnamed object" : object->name.c_str();
-            const ImU32 color = object->primitive == Primitive::Empty ?
+            const ImU32 color = !object->ActiveInHierarchy() ? ImGui::GetColorU32(ImGuiCol_TextDisabled) :
+                object->primitive == Primitive::Empty ?
                 EditorTheme::Icon : ImGui::GetColorU32(ImGuiCol_Text);
             draw->AddText({left + labelOffset, start.y + style.FramePadding.y}, color, label);
             draw->PopClipRect();
             if (ImGui::IsItemHovered() && ImGui::CalcTextSize(label).x > end.x - left - labelOffset)
                 ImGui::SetItemTooltip("%s", label);
-            if (ImGui::BeginDragDropSource())
+            // Whitespace after a label can start a box even when rows fill the list.
+            if (ImGui::IsItemClicked(0) && io.MousePos.x > left + labelOffset + ImGui::CalcTextSize(label).x + 8)
+                BeginObjectBox(rowBox);
+            if (!rowBox.Pending() && ImGui::BeginDragDropSource())
             {
                 // Keep the Inspector on its current target while assigning an object reference.
                 ImGui::SetDragDropPayload("HIERARCHY", &object->id, sizeof(object->id));
@@ -983,6 +1018,21 @@ void DrawHierarchy(const glm::vec2& position, const glm::vec2& size)
         }
     }
     ImGui::PopStyleVar(2);
+    const auto* list = ImGui::GetWindowDrawList();
+    const auto lo = list->GetClipRectMin(), hi = list->GetClipRectMax();
+    if (!overRow && !renameId && ImGui::IsWindowHovered() && ImGui::IsMouseClicked(0) &&
+        ImGui::IsMouseHoveringRect(lo,hi))
+    {
+        BeginObjectBox(rowBox);
+        if (!ImGui::GetIO().KeyShift && !ImGui::GetIO().KeyCtrl) SelectObject(nullptr);
+    }
+    if (rowBox.Update(lo,hi))
+    {
+        auto result = rowBox.Result();
+        for (const auto& row : dropRows)
+            if (rowBox.Intersects(row.min,row.max)) rowBox.Include(result,row.id);
+        ApplyObjectBox(result);
+    }
     ImGui::EndChild();
     if (dropped.empty())
         dropped = project.AcceptSceneDrop();
@@ -1130,6 +1180,13 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
         ImGui::PushID(object.id);
         if (hierarchy.selected.size() > 1)
             ImGui::TextDisabled("%zu selected | Active", hierarchy.selected.size());
+        bool active = object.activeSelf;
+        if (ImGui::Checkbox("##activeSelf", &active))
+        {
+            for (auto* item : hierarchy.selected) item->activeSelf = active;
+            sceneDirty = true;
+        }
+        ImGui::SameLine(0, 5);
         const auto nameStart = ImGui::GetCursorScreenPos();
         ObjectIcons::Draw(*ImGui::GetWindowDrawList(), {nameStart.x + 9, nameStart.y + ImGui::GetFrameHeight()/2},
             18, object.kind, object.primitive);
@@ -1147,7 +1204,8 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
             ImGui::SetItemTooltip("%s", object.asset->u8string().c_str());
         }
         ImGui::Separator();
-        if (object.ui)
+        const bool transition = animation.TransitionInspector(object);
+        if (!transition && object.ui)
         {
             if (ComponentInspector::Section section{object, scene, Component::UI, object.KindName(), sceneDirty})
             {
@@ -1158,7 +1216,7 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
             if (!object.ui)
                 hierarchy.dirty = true;
         }
-        else
+        else if (!transition)
         {
             if (ComponentInspector::Section section{object, scene, Component::Transform, "Transform", sceneDirty, object.transform})
             {
@@ -1186,7 +1244,7 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
             sceneDirty |= ComponentInspector::Draw(*selectedObject, scene, project);
             animation.Inspector(object,scene,project,sceneDirty);
         }
-        sceneDirty |= ComponentInspector::DrawScripts(object,scene,project);
+        if (!transition) sceneDirty |= ComponentInspector::DrawScripts(object,scene,project);
         ImGui::PopID();
     }
     else
@@ -1241,6 +1299,32 @@ GameObject* PickMarker(glm::vec2 origin, glm::vec2 size, glm::vec2 mouse)
             return it->get();
     }
     return nullptr;
+}
+
+bool BoxHitsObject(const ObjectBox& box, const GameObject& object, glm::vec2 origin, glm::vec2 size, bool icons)
+{
+    glm::vec2 center;
+    if (icons && MarkerCenter(object,origin,size,center) &&
+        box.Intersects(ToImVec(center-markerRadius), ToImVec(center+markerRadius))) return true;
+    if (!object.VisibleMesh()) return false;
+    const auto world = WorldMatrix(&object);
+    const auto bounds = ObjectMesh(object).mesh.bounds;
+    glm::vec2 low = origin+size, high = origin;
+    bool projected = false;
+    for (int mask = 0; mask < 8; ++mask)
+    {
+        const glm::vec3 corner{mask&1 ? bounds.x : -bounds.x, mask&2 ? bounds.y : -bounds.y,
+                               mask&4 ? bounds.z : -bounds.z};
+        glm::vec2 uv;
+        float depth;
+        if (!renderer.Project(glm::vec3(world*glm::vec4(corner,1)),uv,depth)) continue;
+        const auto point = origin + uv*size;
+        if (!projected) low = high = point;
+        low = glm::min(low,point);
+        high = glm::max(high,point);
+        projected = true;
+    }
+    return projected && box.Intersects(ToImVec(low),ToImVec(high));
 }
 
 void DrawCameraFrustum(ImDrawList& draw, const GameObject& camera, glm::vec2 origin,
@@ -1465,6 +1549,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
         gizmo.EndDrag();
 
     const auto& input = ImGui::GetIO();
+    static ObjectBox viewBox;
     const bool leftClick = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
     canvas.Layout(scene, topLeft, area);
     auto* widget = hovered && !cameraCaptured ? canvas.Hit(cursor) : nullptr;
@@ -1474,7 +1559,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
         SelectObject(widget);
     canvas.Interact(widget, selectedObject, leftClick && editUI);
 
-    if (selectedObject && selectedObject->HasTransform() && !selectedObject->ui && !snapMove.Active() && !gizmo.IsDragging() && !cameraCaptured &&
+    if (selectedObject && selectedObject->ActiveInHierarchy() && selectedObject->HasTransform() && !selectedObject->ui && !snapMove.Active() && !gizmo.IsDragging() && !cameraCaptured &&
         windowFocused && !input.WantTextInput && !input.KeyCtrl && !input.KeyAlt &&
         !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) &&
         ImGui::IsKeyPressed(ImGuiKey_B, false))
@@ -1514,7 +1599,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
     else if (editUI && !widget && hovered && !cameraCaptured && leftClick)
     {
         const auto& io = ImGui::GetIO();
-        if (selectedObject && selectedObject->HasTransform() && !selectedObject->ui && !io.KeyCtrl && !io.KeyShift)
+        if (selectedObject && selectedObject->ActiveInHierarchy() && selectedObject->HasTransform() && !selectedObject->ui && !io.KeyCtrl && !io.KeyShift)
         {
             gizmo.UpdateGeometry(renderer, *selectedObject, origin, viewportSize);
             if (gizmo.BeginDrag(renderer, *selectedObject, mouse))
@@ -1522,12 +1607,21 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
         }
         if (!gizmo.IsDragging())
         {
+            BeginObjectBox(viewBox);
             auto* picked = display.icons ? PickMarker(origin, viewportSize, mouse) : nullptr;
             if (!picked)
                 picked = PickObject(renderer.Ray((mouse - origin) / viewportSize));
             if (picked || (!io.KeyCtrl && !io.KeyShift))
                 SelectObject(picked, io.KeyCtrl, io.KeyShift);
         }
+    }
+
+    if (windowFocused && editUI && !cameraCaptured && viewBox.Update(topLeft,ToImVec(end)))
+    {
+        auto result = viewBox.Result();
+        for (const auto& item : scene.GetObjects())
+            if (BoxHitsObject(viewBox,*item,origin,viewportSize,display.icons)) viewBox.Include(result,item->id);
+        ApplyObjectBox(result);
     }
 
     if (selectedObject && gizmo.IsDragging())
@@ -1594,7 +1688,7 @@ void DrawSceneViewport(GLFWwindow* window, float deltaTime,
                 draw.AddCircle(point, 5, IM_COL32(96, 255, 193, 255), 16, 2);
             }
         }
-        else if (selectedObject && selectedObject->HasTransform() && !selectedObject->ui && gizmo.GetTool() != TransformTool::Hand)
+        else if (selectedObject && selectedObject->ActiveInHierarchy() && selectedObject->HasTransform() && !selectedObject->ui && gizmo.GetTool() != TransformTool::Hand)
         {
             gizmo.UpdateGeometry(renderer, *selectedObject, origin, viewportSize);
             gizmo.Draw(draw, mouse, hovered && !cameraCaptured);
@@ -1656,6 +1750,12 @@ void DrawEditor(GLFWwindow* window, float deltaTime)
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{4,4});
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{6,4});
     animation.Draw(scene,selectedObject,project,deltaTime,sceneDirty);
+    if (int id=animation.TakeRowSelection())
+        if (auto* item=scene.Find(id); item && item!=selectedObject)
+        {
+            SelectObject(item);
+            RevealActive();
+        }
     ImGui::PopStyleVar(2);
     ImGui::End();
 
