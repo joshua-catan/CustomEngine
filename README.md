@@ -4,6 +4,10 @@
 
 > **Early development.** Files and folders in `Assets/` persist on disk. Scene saving is unavailable, so closing the editor discards scene objects, component settings and material assignments.
 
+See the [native core guide](docs/NativeCore.md) for C++ ownership and transforms, and the [Stage 2 scene runtime guide](docs/SceneRuntime.md) for lifecycle callbacks, registration, searches and in-memory scenes.
+
+[Stage 3 scripting](docs/Scripting.md) covers Project Window components, input bindings, time scaling, timers and lifecycle callbacks.
+
 ## Build and run on Windows
 
 Use a graphics driver with OpenGL 3.0 support and CMake 3.20 or newer. The editor uses Windows Imaging Component for image decoding. Dear ImGui is bundled in `src/external/imgui/`.
@@ -131,7 +135,7 @@ Use one declaration per statement directly inside the script class. Standard C++
 - Each attachment gets its own instance. All enabled scripts run `Start()` once before physics initializes. `Update()` runs before gameplay while the Game window is focused and unpaused. `deltaTime` is in seconds. `GetKey` takes GLFW key codes, including uppercase letters.
 - `gameObject` is the owner. `transform` refers to its local position, rotation in degrees and scale. Copying local positions lines objects up when they share the same parent. Canvas widgets use separate layout settings.
 - Use `GameObject* player = Find("Player");` to find the first matching name.
-- The editor builds each distinct enabled script once per Play session in the background with the configured MSYS2 UCRT64 C++17 compiler. Keep the compiler and `sdk/Script.h` at their configured paths. Add the repository's `sdk` directory to your code editor's include path for completion. Build errors appear in the editor.
+- The editor builds each distinct enabled script once per Play session in the background with the configured MSYS2 UCRT64 C++17 compiler. Keep the compiler and the entire `sdk` directory at their configured paths. Rebuild the engine after changing SDK headers. Add the repository's `sdk` directory to your code editor's include path for completion. Build errors appear in the editor.
 
 ### Cameras and lights
 

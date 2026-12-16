@@ -9,7 +9,7 @@ namespace ComponentInspector
     class Section
     {
     public:
-        Section(GameObject& object, Scene& scene, Component type, const char* name, bool& changed, bool present = true, ScriptComponent* script = nullptr);
+        Section(GameObject& object, Scene& scene, ComponentKind type, const char* name, bool& changed, bool present = true, ScriptComponent* script = nullptr);
         ~Section();
         Section(const Section&) = delete;
         Section& operator=(const Section&) = delete;

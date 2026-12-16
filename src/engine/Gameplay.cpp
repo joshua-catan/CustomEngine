@@ -1,4 +1,7 @@
 #include "Gameplay.h"
+#include "ScriptRuntime.h"
+#include "../../sdk/Time.h"
+#include <stdexcept>
 #include "Transform.h"
 #include "PrimitiveMeshes.h"
 #include <glm/gtc/type_ptr.hpp>
@@ -122,17 +125,43 @@ struct Gameplay::Simulation
     float elapsed = 0;
     bool hasDynamics = false;
 
-    explicit Simulation(Scene& source) : scene(source)
+    ScriptRuntime* scripts;
+    scripting::Frame nativeFrame;
+    scripting::Frame& clock;
+
+    Simulation(Scene& source,ScriptRuntime* runtime)
+        : scene(source),scripts(runtime),clock(runtime ? runtime->Frame() : nativeFrame)
     {
+        scripting::FrameScope scope(clock);
         world.setGravity({0,-9.81f,0});
         btGImpactCollisionAlgorithm::registerAlgorithm(&dispatcher);
+        if (scene.Playing()) throw std::logic_error("Gameplay requires a stopped scene");
+        scene.simulationLocked=true;
+        try { scene.BeginPlay(); }
+        catch (...) { scene.simulationLocked=false; throw; }
     }
 
     ~Simulation()
     {
+        scripting::FrameScope scope(clock);
+        scene.EndPlay();
+        scene.simulationLocked=false;
         for (auto& body : bodies)
             if (!body.suspended)
                 world.removeRigidBody(body.rigid.get());
+    }
+
+    bool Fixed()
+    {
+        scripting::FixedScope fixed(clock);
+        bool changed=scripts && scripts->Run(ScriptRuntime::Phase::Fixed);
+        return scene.FixedUpdate(clock.dt) || changed;
+    }
+
+    bool Late()
+    {
+        bool changed=scene.LateUpdate(clock.dt);
+        return (scripts && scripts->Run(ScriptRuntime::Phase::Late)) || changed;
     }
 
     void AddBody(GameObject& object)
@@ -182,7 +211,7 @@ struct Gameplay::Simulation
                                    const GameObject& defaultOrigin, float reach) const
     {
         const auto* ray = source.raycast ? &*source.raycast : nullptr;
-        if (ray && !source.Enabled(Component::Raycast)) return {};
+        if (ray && !source.Enabled(ComponentKind::Raycast)) return {};
         const auto* from = ray && ray->origin ? scene.Find(ray->origin) : &defaultOrigin;
         if (!source.ActiveInHierarchy() || !from || !from->ActiveInHierarchy() || !from->HasTransform()) return {};
         const auto origin = WorldPosition(*from);
@@ -397,12 +426,12 @@ struct Gameplay::Simulation
     }
 };
 
-Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene))
+Gameplay::Gameplay(Scene& scene,ScriptRuntime* runtime) : simulation(std::make_unique<Simulation>(scene,runtime))
 {
     for (const auto& item : scene.GetObjects())
     {
         if (!item->ActiveInHierarchy()) continue;
-        if (item->animator && item->animator->autoPlay && item->Enabled(Component::Animator) &&
+        if (item->animator && item->animator->autoPlay && item->Enabled(ComponentKind::Animator) &&
             !item->animator->clips.empty() && !item->BodyActive())
         {
             AnimationPlayer player;
@@ -413,7 +442,7 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene
         }
         if (item->ActiveCollider() != Collider::None || item->BodyActive())
             simulation->AddBody(*item);
-        if (item->pickable && item->Enabled(Component::Pickable))
+        if (item->pickable && item->Enabled(ComponentKind::Pickable))
         {
             const auto& pickup = *item->pickable;
             // Explicit bindings take precedence over a target's own default component.
@@ -427,7 +456,7 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene
             auto* camera = scene.Camera();
             simulation->carriers.push_back({item.get(), camera ? camera : item.get()});
         }
-        if (item->look && item->Enabled(Component::Look))
+        if (item->look && item->Enabled(ComponentKind::Look))
         {
             const auto& settings = *item->look;
             auto* view = scene.Find(settings.view);
@@ -446,7 +475,7 @@ Gameplay::Gameplay(Scene& scene) : simulation(std::make_unique<Simulation>(scene
     if (simulation->carriers.empty())
     {
         auto* camera = scene.Camera();
-        if (camera && camera->raycast && camera->Enabled(Component::Raycast))
+        if (camera && camera->raycast && camera->Enabled(ComponentKind::Raycast))
             simulation->carriers.push_back({camera, camera});
     }
     for (const auto& [id, pickup] : simulation->pickups)
@@ -472,20 +501,44 @@ std::optional<RaycastHit> Gameplay::Raycast(const GameObject& source) const
     return simulation->Cast(source, player, camera ? *camera : source, source.raycast->distance);
 }
 
-bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(int)>& held, bool movedByScript)
+bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(int)>& held, bool movedByScript,
+                      const scripting::Devices* devices)
 {
     auto& sim = *simulation;
-    bool changed = sim.Rotate(mouse) || movedByScript;
+    if (!std::isfinite(seconds) || seconds<0) throw std::invalid_argument("Invalid frame duration");
+    scripting::FrameScope scope(sim.clock);
+    scripting::Devices fallback;
+    if (!devices)
+    {
+        for (int key=32;key<=348;++key) fallback.keys[key]=held(key);
+        fallback.motion={mouse.x,mouse.y,0};
+        devices=&fallback;
+    }
+    sim.clock.Advance(seconds,*devices);
+    seconds=sim.clock.dt;
+    bool changed=sim.scripts && sim.scripts->Run(ScriptRuntime::Phase::Update);
+    changed |= sim.scene.Update(seconds);
+    if (seconds==0) return sim.Late() || changed || movedByScript;
+    changed |= sim.Rotate(mouse) || movedByScript;
     bool animated = false;
     for (auto& [object, player] : sim.animations)
         if (!sim.Carried(*object))
             animated |= player.Advance(*object, seconds);
     changed |= sim.FollowAnchors();
     changed |= sim.Interact(held);
-    if (!sim.hasDynamics)
-        return sim.FollowAnchors() || changed || animated;
-    constexpr float step = 1.f / 60;
+    constexpr float step=Time::GetFixedDeltaTime();
     sim.elapsed += std::min(seconds, 0.1f);
+    if (!sim.hasDynamics)
+    {
+        while (sim.elapsed >= step)
+        {
+            changed |= sim.Fixed();
+            sim.elapsed -= step;
+        }
+        changed |= sim.FollowAnchors();
+        changed |= sim.Late();
+        return changed || animated;
+    }
     for (auto& body : sim.bodies)
     {
         if (body.suspended) continue;
@@ -501,6 +554,7 @@ bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(i
     changed |= animated;
     while (sim.elapsed >= step)
     {
+        changed |= sim.Fixed();
         for (auto& body : sim.bodies)
             if (!body.suspended && body.object->PlayerActive())
                 sim.Move(body, held);
@@ -525,5 +579,7 @@ bool Gameplay::Update(float seconds, glm::vec2 mouse, const std::function<bool(i
             }
         }
     }
-    return sim.FollowAnchors() || changed;
+    changed |= sim.FollowAnchors();
+    changed |= sim.Late();
+    return changed;
 }

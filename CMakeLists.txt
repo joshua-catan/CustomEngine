@@ -28,6 +28,9 @@ set(GAMEPLAY_SOURCES
     src/engine/ScriptSource.cpp
     src/engine/Model.cpp
     src/engine/Scene.cpp
+    src/engine/SceneRuntime.cpp
+    src/engine/SceneManager.cpp
+    src/engine/ObjectTransform.cpp
     src/engine/Gameplay.cpp
     src/engine/Animation.cpp
     src/engine/Animator.cpp
@@ -45,6 +48,7 @@ add_executable(MyEngine
     src/editor/ProjectPanel.cpp
     src/editor/AssetPreviews.cpp
     src/editor/CanvasEditor.cpp
+    src/editor/GameInput.cpp
     src/editor/AnimationEditor.cpp
     src/editor/AnimationTimeline.cpp
     src/editor/AnimatorGraph.cpp
@@ -71,7 +75,14 @@ target_include_directories(MyEngine PRIVATE
 
 target_compile_definitions(MyEngine PRIVATE ENGINE_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/Assets")
 
-target_link_libraries(MyEngine PRIVATE ${GAMEPLAY_LIBRARIES} windowscodecs ole32 comdlg32 shell32 gdi32 glfw)
+target_link_libraries(MyEngine PRIVATE ${GAMEPLAY_LIBRARIES} windowscodecs ole32 comdlg32 shell32 gdi32 comctl32 glfw)
+
+add_executable(CoreTests EXCLUDE_FROM_ALL tests/CoreTests.cpp
+    src/engine/Scene.cpp src/engine/SceneRuntime.cpp src/engine/SceneManager.cpp src/engine/ObjectTransform.cpp)
+target_include_directories(CoreTests PRIVATE src)
+enable_testing()
+add_test(NAME Core COMMAND CoreTests)
+add_test(NAME Gameplay COMMAND GameplayTests)
 
 add_executable(GameplayTests EXCLUDE_FROM_ALL tests/GameplayTests.cpp ${GAMEPLAY_SOURCES})
 target_include_directories(GameplayTests PRIVATE src ${BULLET_INCLUDE_DIRS})

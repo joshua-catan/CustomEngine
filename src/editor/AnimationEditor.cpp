@@ -178,7 +178,7 @@ namespace
 {
 bool Animated(const GameObject* o)
 {
-    return o && !o->ui && o->animator && o->Enabled(Component::Animator) && !o->animator->clips.empty();
+    return o && !o->ui && o->animator && o->Enabled(ComponentKind::Animator) && !o->animator->clips.empty();
 }
 bool IsController(const fs::path& path)
 {
@@ -243,7 +243,7 @@ void AnimationEditor::AssignController(GameObject& o, ProjectPanel& project, con
     }
     if (owner==o.id) Stop(o,dirty);
     o.animator=std::move(loaded);
-    o.disabled.reset(size_t(Component::Animator));
+    o.disabled.reset(size_t(ComponentKind::Animator));
     pendingController=0;
     controllerError.clear();
     timeline.Reset();
@@ -414,7 +414,7 @@ void AnimationEditor::Inspector(GameObject& o, Scene& scene, ProjectPanel& proje
         IsController(fs::u8path(static_cast<const char*>(payload->Data)));
     if (!o.animator && !controllerDrag && controllerError.empty()) return;
     const bool hasAnimator = o.animator.has_value();
-    ComponentInspector::Section section{o, scene, Component::Animator, "Animator", dirty, hasAnimator};
+    ComponentInspector::Section section{o, scene, ComponentKind::Animator, "Animator", dirty, hasAnimator};
     if (hasAnimator && !section) return;
     if (!o.animator && !controllerDrag)
     {
@@ -1194,7 +1194,7 @@ void AnimationEditor::Draw(Scene& scene, GameObject* selected, ProjectPanel& pro
         }
         catch (const std::exception& e) { if (owner == loadingFor) status = e.what(); }
     }
-    bool usable = selected && selected->ActiveInHierarchy() && selected->HasTransform() && selected->Enabled(Component::Animator);
+    bool usable = selected && selected->ActiveInHierarchy() && selected->HasTransform() && selected->Enabled(ComponentKind::Animator);
     if (selected && (!usable || !selected->animator || player.state >= int(selected->animator->clips.size())))
     {
         if (original || playing) Stop(*selected,dirty);

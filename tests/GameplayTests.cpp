@@ -23,6 +23,38 @@ static void Advance(Gameplay& game, int frames, int key = 0)
         game.Update(1.f / 60, {}, [key](int k) { return k == key; });
 }
 
+struct NativeProbe : Component
+{
+    int fixed=0,updates=0,late=0,starts=0,stops=0;
+    void Start() override { ++starts; }
+    void Update(float) override { ++updates; }
+    void FixedUpdate(float) override { ++fixed; }
+    void LateUpdate(float) override { ++late; }
+    void OnDestroy() override { ++stops; }
+};
+
+static void TestNativeGameplay()
+{
+    for (bool dynamic : {false,true})
+    {
+        Scene scene;
+        auto* probe=scene.CreateObject("Probe");
+        if (dynamic)
+        {
+            probe->collider=Collider::Box;
+            probe->rigidBody.emplace();
+        }
+        auto* c=probe->AddComponent<NativeProbe>();
+        {
+            Gameplay game(scene);
+            Check(c->starts==1,"Begin native play");
+            game.Update(1.f/30,{},[](int){ return false; });
+            Check(c->updates==1 && c->fixed==2 && c->late==1,"Native and physics fixed steps");
+        }
+        Check(c->stops==1 && !scene.Playing(),"End native play");
+    }
+}
+
 static void TestBody(Collider shape)
 {
     Scene scene;
@@ -125,8 +157,8 @@ static void TestComponentState()
         Check(view->rotation.x > 10 && body->rotation.x == 0 && body->position.y == 0,
             "Pitch must not tilt walking");
     }
-    body->disabled.set(size_t(Component::Player));
-    view->disabled.set(size_t(Component::Look));
+    body->disabled.set(size_t(ComponentKind::Player));
+    view->disabled.set(size_t(ComponentKind::Look));
     {
         Gameplay game(scene);
         const auto start = Vec(body->position);
@@ -140,16 +172,16 @@ static void TestComponentState()
         game.Update(.02f, {30,0}, forward);
         Check(view->rotation.y == 0, "Camera cannot be a yaw target");
     }
-    view->disabled.set(size_t(Component::Camera));
+    view->disabled.set(size_t(ComponentKind::Camera));
     Check(!scene.Camera(), "Disabled camera");
-    scene.RemoveComponent(*body, Component::Player);
+    scene.RemoveComponent(*body, ComponentKind::Player);
     Check(!body->player && body->ActiveCollider() == Collider::Capsule && body->BodyActive(),
         "Deleting the controller preserves the collider and rigid body");
-    scene.RemoveComponent(*body, Component::RigidBody);
+    scene.RemoveComponent(*body, ComponentKind::RigidBody);
     Check(!body->BodyActive() && body->ActiveCollider() == Collider::Capsule, "Independent collider");
-    scene.RemoveComponent(*body, Component::Collider);
+    scene.RemoveComponent(*body, ComponentKind::Collider);
     Check(body->ActiveCollider() == Collider::None, "Delete collider");
-    scene.RemoveComponent(*body, Component::Transform);
+    scene.RemoveComponent(*body, ComponentKind::Transform);
     Check(!body->HasTransform() && WorldPosition(*view) == Vec(view->position), "Identity without transform");
 }
 
@@ -190,10 +222,10 @@ static void TestMaterial()
     Check(copy->material->tiling[0] == 3 && copy->material->tiling[1] == .5f, "Game keeps material tiling");
     copy->material->metallic = 0;
     Check(box->material->metallic == .8f, "Independent material copies");
-    box->disabled.set(size_t(Component::Material));
+    box->disabled.set(size_t(ComponentKind::Material));
     Check(!box->ActiveMaterial() && box->CastsShadows(), "Disabled material restores defaults");
-    scene.RemoveComponent(*box, Component::Material);
-    Check(!box->material && box->Enabled(Component::Material), "Material removal clears disabled state");
+    scene.RemoveComponent(*box, ComponentKind::Material);
+    Check(!box->material && box->Enabled(ComponentKind::Material), "Material removal clears disabled state");
 }
 
 static void TestChildAnimation()
@@ -325,15 +357,15 @@ static void TestAnimation()
     Gameplay gameplay(game);
     gameplay.Update(.4f,{},[](int){return false;});
     Check(game.Find(obj->id)->position.x == 17 && obj->position.x == 4, "Game runs isolated animation");
-    obj->disabled.set(size_t(Component::Animator));
+    obj->disabled.set(size_t(ComponentKind::Animator));
     Check(!player.Advance(*obj,.5) && obj->position.x == 4, "Disabled animator");
     a.RemoveParameter(0);
     Check(a.transitions.empty(), "Remove dependent transitions");
     a.entry = 1;
     a.RemoveClip(0);
     Check(a.entry == 0, "Repair entry index");
-    scene.RemoveComponent(*obj,Component::Animator);
-    Check(!obj->animator && obj->Enabled(Component::Animator), "Remove animator");
+    scene.RemoveComponent(*obj,ComponentKind::Animator);
+    Check(!obj->animator && obj->Enabled(ComponentKind::Animator), "Remove animator");
 
     namespace fs = std::filesystem;
     auto file = fs::temp_directory_path() / ("mest-" +
@@ -509,7 +541,7 @@ static void TestPickupReferences()
         Advance(game, 1);
         Check(std::abs(held->position.x - .4f) < .001f, "Dropped item stops following hand");
     }
-    player->disabled.set(size_t(Component::Pickable));
+    player->disabled.set(size_t(ComponentKind::Pickable));
     {
         Gameplay game(scene);
         Advance(game, 1, 'E');
@@ -566,9 +598,9 @@ static void TestEquipAndRaycast()
     hit = game.Raycast(*view);
     Check(hit && hit->object == item && hit->pickupTarget == item &&
           std::abs(hit->distance-1.5f)<.05f && std::abs(hit->point.z+1.5f)<.05f, "Ray hit details");
-    view->disabled.set(size_t(Component::Raycast));
+    view->disabled.set(size_t(ComponentKind::Raycast));
     Check(!game.Raycast(*view), "Disabled raycast");
-    view->disabled.reset(size_t(Component::Raycast));
+    view->disabled.reset(size_t(ComponentKind::Raycast));
     Advance(game,1,'F');
     Check(!item->VisibleMesh() && !child->CastsShadows() && !game.Raycast(*view), "Stow entire item on pickup");
     hand->position.x = .7f;
@@ -601,9 +633,9 @@ static void TestMeshRenderer()
     Check(!cube->VisibleMesh(), "Zero opacity");
     cube->meshRenderer->opacity = .5f;
     cube->meshRenderer->shadows = ShadowMode::On;
-    cube->disabled.set(size_t(Component::MeshRenderer));
+    cube->disabled.set(size_t(ComponentKind::MeshRenderer));
     Check(!cube->VisibleMesh() && !cube->CastsShadows(), "Renderer disabled");
-    scene.RemoveComponent(*cube, Component::MeshRenderer);
+    scene.RemoveComponent(*cube, ComponentKind::MeshRenderer);
     Check(!cube->VisibleMesh() && !cube->meshRenderer, "Renderer removed");
 }
 
@@ -698,12 +730,132 @@ static void TestSceneHistory()
     Check(count == 50 && scene.Find(rootId)->position.z == 10, "Bounded scene history");
 }
 
+static void TestFrameScript(const std::filesystem::path& root)
+{
+    namespace fs=std::filesystem;
+    auto file=std::make_shared<fs::path>(root/"FrameProbe.cpp");
+    std::ofstream(*file)<<R"cpp(#include <Script.h>
+class FrameProbe : public Component
+{
+public:
+    Text label;
+    int step=0;
+    void Awake() override { label.text="A"; }
+    void OnEnable() override { label.text+="E"; }
+    void Start() override
+    {
+        label.text+="S";
+        Input::BindAction("Jump",KeyCode::Space,0,int(PadButton::A));
+        Input::BindAxis("Horizontal",KeyCode::J,KeyCode::L);
+        Input::SetMouseSensitivity(2);
+        Time::SetTimeScale(.5f);
+        if (FindWithTag("Hero")!=GetGameObject() || !GetComponentInChildren<Animation>()) throw 1;
+        auto& child=Find("Model")->transform;
+        Vector3 local;
+        if (!child.SetPosition({0,7,0}) || !child.TryInverseTransformPoint({0,8,0},local) ||
+            local.y!=1 || child.position.y!=5 || child.Forward().z!=-1) throw 4;
+        Invoke([this]{ label.text+="I"; },1.f/60);
+        auto id=Invoke([this]{ label.text+="BAD"; },0);
+        CancelInvoke(id);
+        StartCoroutine([this]{
+            ++step;
+            label.text+="C";
+            return step==1 ? WaitForFrames(2) : Finished();
+        });
+    }
+    void Update(float dt) override
+    {
+        if (dt!=Time::GetDeltaTime() || dt!=deltaTime) throw 2;
+        label.text+="U";
+        if (Input::GetButtonDown("Jump")) label.text+="+";
+        if (Input::GetButtonUp("Jump")) label.text+="-";
+        if (Input::GetKeyDown(KeyCode::Space) && Input::GetMouseButtonDown(0) &&
+            Input::GamepadConnected() && Input::GetGamepadButtonDown(PadButton::A) &&
+            Input::GetTouchCount()==1 && Input::GetTouch(0).id==42 && Input::GetMouseDelta().x==6 &&
+            Input::GetAxis("Horizontal")==1 && Time::GetUnscaledDeltaTime()==dt*2) label.text+="P";
+        if (Input::GetKeyUp(KeyCode::Space) && Input::GetGamepadButtonUp(PadButton::A) &&
+            Input::GetMouseButtonUp(0)) label.text+="R";
+        if (Input::GetKeyDown(KeyCode::P)) Time::SetTimeScale(0);
+        if (Input::GetKeyDown(KeyCode::R)) Time::SetTimeScale(1);
+        GetTransform()->Translate({dt,0,0});
+    }
+    void FixedUpdate(float dt) override
+    {
+        if (dt!=Time::GetFixedDeltaTime() || dt!=Time::GetDeltaTime()) throw 3;
+        label.text+="F";
+    }
+    void LateUpdate() override { label.text+="L"; }
+    void OnDisable() override { label.text+="D"; }
+    void OnDestroy() override { label.text+="X"; }
+};
+SCRIPT(FrameProbe)
+)cpp";
+    Scene scene;
+    auto* node=scene.CreateObject("Test");
+    node->SetTag("Hero");
+    node->position.y=2;
+    auto* child=scene.CreateObject("Model");
+    scene.SetParent(*child,node);
+    child->animator.emplace();
+    auto* label=scene.CreateSpecial(ObjectKind::Text);
+    node->AddScript(file);
+    node->scripts.front().references[{ScriptType::Text,"label"}]=label->id;
+    auto& log=label->ui->text;
+    {
+        ScriptRuntime runtime(ScriptRuntime::Collect(scene),root);
+        runtime.Start(scene);
+        Gameplay game(scene,&runtime);
+        scripting::Devices input;
+        auto tick=[&] { game.Update(1.f/30,{},[](int){return false;},false,&input); };
+        input.keys.set(32).set('L');
+        input.mouse.set(0);
+        input.connected=true;
+        input.pad.set(0);
+        input.count=1;
+        input.touches[0].id=42;
+        input.motion.x=3;
+        tick();
+        Check(log=="AESICU+PFL","Component SDK, scaled time, bindings, input and callback order");
+        tick();
+        Check(log=="AESICU+PFLUFL","Held input produces no repeated edge");
+        input={};
+        input.keys.set('P');
+        tick();
+        Check(log=="AESICU+PFLUFLCU-RFL","Release edges and coroutine resumption");
+        auto before=node->position.x;
+        input={};
+        input.keys.set('R');
+        tick();
+        Check(node->position.x==before && log.substr(log.size()-2)=="UL","Zero time scale keeps controls alive");
+        node->SetActive(false);
+        tick();
+        node->SetActive(true);
+        tick();
+        Check(log.substr(log.size()-6)=="DEUFFL","Enable without duplicate Start");
+    }
+    Check(log.substr(log.size()-2)=="DX","Script teardown before DLL unload");
+    std::ofstream(*file)<<R"cpp(
+extern "C" __declspec(dllexport) unsigned long long ScriptAbi() { return 0; }
+extern "C" __declspec(dllexport) void* CreateScriptInstance() { return nullptr; }
+)cpp";
+    bool rejected=false;
+    try
+    {
+        ScriptRuntime incompatible(ScriptRuntime::Collect(scene),root);
+        incompatible.Start(scene);
+    }
+    catch (const std::runtime_error& e) { rejected=std::string(e.what()).find("different Script SDK")!=std::string::npos; }
+    Check(rejected,"Reject a mismatched SDK before calling the factory");
+    fs::remove(*file);
+}
+
 static void TestScripts()
 {
     namespace fs = std::filesystem;
     const auto root = fs::temp_directory_path() / ("mest script test " +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Check(fs::create_directory(root), "Create script fixture");
+    TestFrameScript(root);
     auto file = std::make_shared<fs::path>(root / "Spin object.cpp");
     std::ofstream(*file) << R"cpp(#include <Script.h>
 class Spin : public Script
@@ -804,11 +956,11 @@ SCRIPT(Spin)
         Check(a->position.y == 0 && b->scale.z == 1 && image->ui->visible && text->ui->text != "Ready",
               "Scripts are isolated to Play");
     }
-    editor.RemoveComponent(*b,Component::Animator);
+    editor.RemoveComponent(*b,ComponentKind::Animator);
     Check(!refs.count(fields[5]) && refs.count(fields[0]),"Removing Animator clears only Animation references");
     editor.DeleteObject(b->id);
     Check(refs.size() == 2, "Clear typed script references");
-    editor.RemoveComponent(*image,Component::UI);
+    editor.RemoveComponent(*image,ComponentKind::UI);
     Check(refs.size() == 1 && refs.count(fields[3]), "Clear removed UI component references");
     std::ofstream(*file) << "invalid C++";
     bool failed = false;
@@ -821,6 +973,7 @@ SCRIPT(Spin)
 
 int main()
 {
+    TestNativeGameplay();
     TestScripts();
     TestObjectActivation();
     TestSceneHistory();

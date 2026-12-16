@@ -105,7 +105,23 @@ ScriptSource ReadScript(const std::filesystem::path& path)
             if ((word(i) != "class" && word(i) != "struct") || word(i+2) != ":") continue;
             size_t base = i+3;
             if (word(base) == "public") ++base;
-            if (word(base) != "Script" || word(base+1) != "{") continue;
+            if ((word(base)!="Script" && word(base)!="Component") || word(base+1)!="{") continue;
+            if (word(base)=="Component")
+            {
+                // A component with no explicit constructor can use the concise SDK form.
+                bool constructor=false;
+                for (size_t k=base+2; k<tokens.size() && word(k)!="}"; ++k)
+                    if ((word(k)==word(i+1) && word(k+1)=="(") ||
+                        (word(k)=="using" && (word(k+1)=="Component" || word(k+1)=="Script")))
+                        constructor=true;
+                if (!constructor)
+                {
+                    const auto end=tokens[base+1].start+1;
+                    result.code.append(source,cursor,end-cursor);
+                    result.code+=" using Script::Script; ";
+                    cursor=end;
+                }
+            }
             exposed = word(i) == "struct";
             depth = 1;
             start = true;

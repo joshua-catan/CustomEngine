@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CanvasEditor.h"
+#include "GameInput.h"
 #include "engine/Renderer.h"
 #include "engine/Gameplay.h"
 #include "engine/ScriptRuntime.h"
@@ -35,6 +36,7 @@ public:
     void Pause(bool value)
     {
         paused = value;
+        input.Reset();
         if (paused)
             Capture(false);
         else
@@ -76,7 +78,9 @@ public:
                 return false;
             }
         }
-        gameplay = std::make_unique<Gameplay>(world);
+        try { gameplay = std::make_unique<Gameplay>(world,scripts.get()); }
+        catch (const std::exception& e) { error=e.what(); Stop(editor); return false; }
+        catch (...) { error="Native component initialization failed"; Stop(editor); return false; }
         captureRequested = true;
         cameraPosition = position;
         cameraYaw = yaw;
@@ -97,9 +101,22 @@ public:
             return false;
         }
         glfwSetWindowUserPointer(window, this);
+        input.Attach(window);
+        glfwSetKeyCallback(window,[](GLFWwindow* w,int key,int,int action,int) {
+            auto* game=static_cast<GameWindow*>(glfwGetWindowUserPointer(w));
+            if (!game->paused) game->input.Key(key,action);
+        });
+        glfwSetWindowFocusCallback(window,[](GLFWwindow* w,int focused) {
+            if (!focused) static_cast<GameWindow*>(glfwGetWindowUserPointer(w))->input.Reset();
+        });
+        glfwSetScrollCallback(window,[](GLFWwindow* w,double,double y) {
+            auto* game=static_cast<GameWindow*>(glfwGetWindowUserPointer(w));
+            if (!game->paused) game->input.Scroll(float(y));
+        });
         glfwSetMouseButtonCallback(window, [](GLFWwindow* w, int button, int action, int)
         {
             auto* game = static_cast<GameWindow*>(glfwGetWindowUserPointer(w));
+            if (!game->paused) game->input.Button(button,action);
             if (button != GLFW_MOUSE_BUTTON_LEFT || game->paused || game->captured)
                 return;
             auto* previous = ImGui::GetCurrentContext();
@@ -131,6 +148,7 @@ public:
         }
         glfwDestroyWindow(window);
         renderer.Shutdown();
+        gameplay.reset();
         scripts.reset();
         auto reason = std::move(error);
         *this = GameWindow{};
@@ -168,23 +186,16 @@ public:
             captureRequested = false;
             double mx, my;
             glfwGetCursorPos(window, &mx, &my);
-            const auto delta = captured ? glm::vec2(mx - lastX, my - lastY) : glm::vec2(0);
+            const auto sample=input.Sample(window,float(mx),float(my),float(mx-lastX),float(my-lastY));
+            const auto delta=captured ? glm::vec2(sample.motion.x,sample.motion.y) : glm::vec2(0);
             lastX = mx;
             lastY = my;
-            const std::function<bool(int)> held = [&](int key) {
-                return key >= GLFW_KEY_SPACE && key <= GLFW_KEY_LAST && glfwGetKey(window, key) == GLFW_PRESS;
+            const auto held=[&](int key) {
+                return key>=0 && size_t(key)<sample.keys.size() && sample.keys[key];
             };
-            if (scripts)
-            {
-                try { changed = scripts->Update(dt, held); }
-                catch (const std::exception& e) { error = e.what(); }
-                if (!error.empty())
-                {
-                    Stop(editor);
-                    return;
-                }
-            }
-            changed = gameplay->Update(dt, delta, held, changed);
+            try { changed=gameplay->Update(dt,delta,held,false,&sample); }
+            catch (const std::exception& e) { error=e.what(); Stop(editor); return; }
+            catch (...) { error="Native component update failed"; Stop(editor); return; }
         }
 
         // VAOs belong to the editor GL context. Share only the finished texture.
@@ -273,14 +284,15 @@ private:
         glfwGetCursorPos(window, &lastX, &lastY);
     }
 
+    GameInput input;
     bool captured = false, captureRequested = false;
     double lastX = 0, lastY = 0;
     GLFWwindow* window = nullptr;
     ImGuiContext* context = nullptr;
     bool paused = false;
     Scene world;
-    std::unique_ptr<Gameplay> gameplay;
     std::unique_ptr<ScriptRuntime> scripts;
+    std::unique_ptr<Gameplay> gameplay;
     CanvasEditor canvas;
     Renderer renderer;
     Vector3 cameraPosition;

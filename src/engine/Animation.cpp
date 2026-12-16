@@ -279,7 +279,7 @@ static bool Changed(const GameObject& object,const TransformKey& before)
 
 bool AnimationPlayer::Advance(GameObject& object, double seconds, bool evaluate)
 {
-    if (!object.animator || !object.Enabled(Component::Animator) || !object.HasTransform()) return false;
+    if (!object.animator || !object.Enabled(ComponentKind::Animator) || !object.HasTransform()) return false;
     auto& animator = *object.animator;
     if (state < 0 || state >= int(animator.clips.size())) return false;
     auto fire = [&](const std::string& name) {

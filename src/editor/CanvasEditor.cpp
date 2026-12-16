@@ -35,7 +35,7 @@ void CanvasEditor::Layout(const Scene& scene, ImVec2 origin, ImVec2 size)
         {
             const auto& ui = *object->ui;
             const bool visible = toggled.count(object->id) ? !ui.visible : ui.visible;
-            if (!visible || !object->Enabled(Component::UI))
+            if (!visible || !object->Enabled(ComponentKind::UI))
                 continue;
             if (object->kind == ObjectKind::Canvas)
             {

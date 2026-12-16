@@ -1,5 +1,6 @@
 #pragma once
 #include "Scene.h"
+#include "../../sdk/Frame.h"
 #include <functional>
 #include <set>
 
@@ -12,6 +13,9 @@ public:
     ScriptRuntime(const Sources& files, const std::filesystem::path& root);
     ~ScriptRuntime();
     void Start(Scene& world);
+    scripting::Frame& Frame();
+    enum class Phase { Begin, Update, Fixed, Late };
+    bool Run(Phase phase);
     bool Update(float dt, const std::function<bool(int)>& held);
 private:
     struct State;

@@ -1,10 +1,13 @@
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include "Scene.h"
+#include "ObjectReferences.h"
 #include "Transform.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtx/euler_angles.hpp>
 #include <unordered_map>
+#include <unordered_set>
+#include <stdexcept>
 
 glm::mat4 ObjectRotation(const Vector3& degrees)
 {
@@ -82,25 +85,111 @@ Scene Scene::Clone() const
     for (auto& object : copy.objects)
         if (object->parent)
             object->parent = nodes.at(object->parent);
+    copy.ResetIndexes();
     return copy;
 }
 
 GameObject* Scene::CreateObject(const std::string& name)
 {
+    CheckEdit();
     auto object = std::make_unique<GameObject>(nextId++, name);
 
     GameObject* result = object.get();
     objects.push_back(std::move(object));
 
+    Adopt(*result);
     return result;
+}
+
+std::vector<GameObject*> Scene::Children(const GameObject& parent) const
+{
+    Index();
+    auto it=children.find(&parent);
+    return it==children.end() ? std::vector<GameObject*>{} : it->second;
+}
+
+bool Scene::Destroy(ObjectHandle handle)
+{
+    auto* item=handle.Get();
+    return item && Find(item->id)==item && DeleteObject(item->id);
+}
+
+GameObject* Scene::Instantiate(const GameObject& source)
+{
+    auto* original=Find(source.id);
+    if (original!=&source) return nullptr;
+    std::vector<GameObject*> sources;
+    for (const auto& item : objects)
+        if (item.get()==&source || item->HasAncestor(&source)) sources.push_back(item.get());
+    return CloneObjects(sources).at(original);
+}
+
+std::unordered_map<GameObject*,GameObject*> Scene::CloneObjects(const std::vector<GameObject*>& sources)
+{
+    return CopyFrom(*this,sources);
+}
+
+std::unordered_map<GameObject*,GameObject*> Scene::CopyFrom(const Scene& sourceScene,
+    const std::vector<GameObject*>& sources)
+{
+    CheckEdit();
+    // Stage the entire copy before publishing it. A throwing custom copy leaves the scene intact.
+    std::unordered_map<GameObject*,GameObject*> copies;
+    std::unordered_map<int,int> ids;
+    std::vector<std::unique_ptr<GameObject>> pending;
+    std::unordered_set<GameObject*> owned;
+    for (const auto& node : sourceScene.objects) owned.insert(node.get());
+    int next=nextId;
+    for (auto* source : sources)
+    {
+        if (!owned.count(source) || copies.count(source))
+            throw std::invalid_argument("CloneObjects requires distinct objects in this scene");
+        auto copy=std::make_unique<GameObject>(*source);
+        copy->id=next++;
+        ids.emplace(source->id,copy->id);
+        copies.emplace(source,copy.get());
+        pending.push_back(std::move(copy));
+    }
+    auto remap=[&](int& id) {
+        if (auto it=ids.find(id); it!=ids.end()) id=it->second;
+        else if (this!=&sourceScene && id>0) id=0;
+    };
+    for (auto& copy : pending)
+    {
+        if (auto it=copies.find(copy->parent);it!=copies.end()) copy->parent=it->second;
+        else if (this!=&sourceScene) copy->parent=nullptr;
+        for (auto& script : copy->scripts)
+            for (auto& [field, id] : script.references) remap(id);
+        if (copy->raycast) remap(copy->raycast->origin);
+        if (copy->player) remap(copy->player->holdObject);
+        if (copy->pickable)
+        {
+            const bool bound=copy->pickable->target>0;
+            remap(copy->pickable->target);
+            if (bound && !copy->pickable->target) copy->pickable->target=-1;
+            remap(copy->pickable->hand);
+        }
+        if (copy->look)
+        {
+            remap(copy->look->view);
+            remap(copy->look->body);
+        }
+        if (copy->ui) remap(copy->ui->toggleTarget);
+    }
+    objects.reserve(objects.size()+pending.size());
+    for (auto& copy : pending)
+    {
+        objects.push_back(std::move(copy));
+        Adopt(*objects.back());
+    }
+    nextId=next;
+    return copies;
 }
 
 GameObject* Scene::Find(int id) const
 {
-    for (const auto& object : objects)
-        if (object->id == id)
-            return object.get();
-    return nullptr;
+    auto it=ids.find(id);
+    return it==ids.end() ? nullptr : it->second;
 }
 
 GameObject* Scene::Camera() const
@@ -120,6 +209,7 @@ GameObject* Scene::Camera() const
 
 GameObject* Scene::CreateSpecial(ObjectKind kind, GameObject* context)
 {
+    if (context && Find(context->id)!=context) return nullptr;
     const char* label = kindNames[static_cast<size_t>(kind)];
     GameObject* parent = context;
     if (kind > ObjectKind::Canvas && (!parent || !parent->Canvas()))
@@ -190,6 +280,8 @@ GameObject* Scene::CreateSpecial(ObjectKind kind, GameObject* context)
 
 bool Scene::SetParent(GameObject& object, GameObject* parent, bool keepWorld)
 {
+    CheckEdit();
+    if (Find(object.id)!=&object || (parent && Find(parent->id)!=parent)) return false;
     if (parent == &object || (parent && parent->HasAncestor(&object)))
         return false;
     if (object.IsWidget() && (!parent || !parent->Canvas()))
@@ -214,20 +306,24 @@ bool Scene::SetParent(GameObject& object, GameObject* parent, bool keepWorld)
         object.scale = Components(scale);
     }
     object.parent = parent;
+    dirty=true;
     return true;
 }
 
-void Scene::RemoveComponent(GameObject& object, Component type)
+void Scene::RemoveComponent(GameObject& object, ComponentKind type)
 {
-    if (type == Component::Transform || type == Component::UI || type == Component::Animator)
+    CheckEdit();
+    if (Find(object.id)!=&object) return;
+    dirty=true;
+    if (type == ComponentKind::Transform || type == ComponentKind::UI || type == ComponentKind::Animator)
         for (auto& owner : objects)
             for (auto& script : owner->scripts)
                 for (auto it = script.references.begin(); it != script.references.end(); )
                 {
                     const auto field = it->first.type;
-                    const bool removed = (type == Component::Transform && field == ScriptType::Transform) ||
-                        (type == Component::Animator && field == ScriptType::Animation) ||
-                        (type == Component::UI && (field == ScriptType::Text || field == ScriptType::Image));
+                    const bool removed = (type == ComponentKind::Transform && field == ScriptType::Transform) ||
+                        (type == ComponentKind::Animator && field == ScriptType::Animation) ||
+                        (type == ComponentKind::UI && (field == ScriptType::Text || field == ScriptType::Image));
                     if (it->second == object.id && removed)
                         it = script.references.erase(it);
                     else ++it;
@@ -235,37 +331,37 @@ void Scene::RemoveComponent(GameObject& object, Component type)
     object.disabled.reset(static_cast<size_t>(type));
     switch (type)
     {
-    case Component::Transform:
+    case ComponentKind::Transform:
         object.transform = false;
         object.position = object.rotation = {};
         object.scale = {1,1,1};
         break;
-    case Component::Camera:
+    case ComponentKind::Camera:
         if (mainCamera == object.id) mainCamera = 0;
         if (object.kind == ObjectKind::Camera) object.kind = ObjectKind::Spatial;
         object.camera = false;
         object.fieldOfView = 60;
         object.viewDistance = 1000;
         break;
-    case Component::Light:
+    case ComponentKind::Light:
         object.light.reset();
         object.kind = ObjectKind::Spatial;
         break;
-    case Component::Collider:
+    case ComponentKind::Collider:
         object.collider = Collider::None;
         object.capsuleHeight = 2;
         object.capsuleRadius = 0.5f;
         break;
-    case Component::MeshRenderer: object.meshRenderer.reset(); break;
-    case Component::Script: object.scripts.clear(); break;
-    case Component::Raycast: object.raycast.reset(); break;
-    case Component::Pickable: object.pickable.reset(); break;
-    case Component::Animator: object.animator.reset(); break;
-    case Component::Material: object.material.reset(); break;
-    case Component::RigidBody: object.rigidBody.reset(); break;
-    case Component::Player: object.player.reset(); break;
-    case Component::Look: object.look.reset(); break;
-    case Component::UI:
+    case ComponentKind::MeshRenderer: object.meshRenderer.reset(); break;
+    case ComponentKind::Script: object.scripts.clear(); break;
+    case ComponentKind::Raycast: object.raycast.reset(); break;
+    case ComponentKind::Pickable: object.pickable.reset(); break;
+    case ComponentKind::Animator: object.animator.reset(); break;
+    case ComponentKind::Material: object.material.reset(); break;
+    case ComponentKind::RigidBody: object.rigidBody.reset(); break;
+    case ComponentKind::Player: object.player.reset(); break;
+    case ComponentKind::Look: object.look.reset(); break;
+    case ComponentKind::UI:
     {
         // Keep the object and its children. Widgets still need a canvas for layout.
         bool needsCanvas = false;
@@ -292,45 +388,29 @@ void Scene::RemoveComponent(GameObject& object, Component type)
                 item->ui->toggleTarget = 0;
         break;
     }
-    case Component::Count: break;
+    case ComponentKind::Count: break;
     }
 }
 
 bool Scene::DeleteObject(int id)
 {
+    CheckEdit();
     for (auto it = objects.begin(); it != objects.end(); ++it)
     {
         if (*it && (*it)->id == id)
         {
+            for (auto& entry : (*it)->components.entries) Detach(entry.value.get());
             if (mainCamera == id)
                 mainCamera = 0;
             for (auto& child : objects)
             {
                 if (child->parent == it->get() && !SetParent(*child, (*it)->parent))
                     child->parent = (*it)->parent;
-                if (child->raycast && child->raycast->origin == id)
-                    child->raycast->origin = 0;
-                for (auto& script : child->scripts)
-                    for (auto it = script.references.begin(); it != script.references.end(); )
-                        if (it->second == id) it = script.references.erase(it);
-                        else ++it;
-                if (child->pickable)
-                {
-                    // A deleted target must not silently make its owner pickable.
-                    if (child->pickable->target == id) child->pickable->target = -1;
-                    if (child->pickable->hand == id) child->pickable->hand = 0;
-                }
-                if (child->player && child->player->holdObject == id)
-                    child->player->holdObject = 0;
-                if (child->look)
-                {
-                    if (child->look->body == id) child->look->body = 0;
-                    if (child->look->view == id) child->look->view = 0;
-                }
-                if (child->ui && child->ui->toggleTarget == id)
-                    child->ui->toggleTarget = 0;
+                ClearObjectReferences(*child,[id](int target){ return target==id; });
             }
             const bool removedCanvas = (*it)->kind == ObjectKind::Canvas;
+            ids.erase(id);
+            dirty=componentsDirty=true;
             objects.erase(it);
             if (!removedCanvas)
                 return true;
@@ -349,11 +429,6 @@ bool Scene::DeleteObject(int id)
     }
 
     return false;
-}
-
-std::vector<std::unique_ptr<GameObject>>& Scene::GetObjects()
-{
-    return objects;
 }
 
 const std::vector<std::unique_ptr<GameObject>>& Scene::GetObjects() const

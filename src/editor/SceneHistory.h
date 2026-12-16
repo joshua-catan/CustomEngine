@@ -37,7 +37,7 @@ class SceneHistory
     }
     static auto Fields(const GameObject& v)
     {
-        return std::tie(v.id,v.name,v.activeSelf,v.primitive,v.kind,v.disabled,v.transform,v.camera,v.capsuleHeight,
+        return std::tie(v.id,v.name,v.tag,v.layer,v.activeSelf,v.primitive,v.kind,v.disabled,v.transform,v.camera,v.capsuleHeight,
                         v.capsuleRadius,v.fieldOfView,v.viewDistance,v.collider,v.model,v.asset,v.scripts);
     }
 
@@ -222,7 +222,7 @@ public:
                 nodes.at(record->object.id)->parent = nodes.at(record->parent);
 
         // Keep the live ID allocator monotonic, including when branching after undo.
-        scene.GetObjects().swap(restored);
+        scene.RestoreObjects(std::move(restored));
         scene.mainCamera = state.camera;
         h = {};
         for (int id : state.selected) h.selected.insert(nodes.at(id));

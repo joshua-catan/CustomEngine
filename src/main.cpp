@@ -172,78 +172,20 @@ void DuplicateSelected()
             originals.push_back(object.get());
     }
 
-    std::unordered_map<GameObject*, GameObject*> copies;
+    const auto copies=scene.CloneObjects(originals);
     for (auto* source : originals)
     {
-        // Child animation tracks bind by name relative to the copied root.
-        std::string name = source->name;
-        if (!hierarchy.Covered(source->parent))
-        {
-            const std::string base = source->name.substr(0, 231) + " Copy";
-            name = base;
-            for (int suffix = 2; !names.insert(name).second; ++suffix)
-                name = base + " " + std::to_string(suffix);
-        }
-        GameObject* copy = scene.CreateObject(name);
-        copy->activeSelf = source->activeSelf;
-        copy->kind = source->kind;
-        copy->ui = source->ui;
-        copy->light = source->light;
-        copy->material = source->material;
-        copy->meshRenderer = source->meshRenderer;
-        copy->pickable = source->pickable;
-        copy->raycast = source->raycast;
-        copy->disabled = source->disabled;
-        copy->transform = source->transform;
-        copy->capsuleHeight = source->capsuleHeight;
-        copy->capsuleRadius = source->capsuleRadius;
-        copy->camera = source->camera;
-        copy->fieldOfView = source->fieldOfView;
-        copy->viewDistance = source->viewDistance;
-        copy->collider = source->collider;
-        copy->rigidBody = source->rigidBody;
-        copy->player = source->player;
-        copy->look = source->look;
-        copy->animator = source->animator;
-        copy->primitive = source->primitive;
-        copy->model = source->model;
-        copy->scripts = source->scripts;
-        copy->asset = source->asset;
-        copy->position = source->position;
-        if (!copy->ui && !hierarchy.Covered(source->parent))
-            copy->position = Components(LocalPoint(source->parent, WorldPosition(*source) + glm::vec3(1.25f,0,0)));
-        else if (copy->IsWidget() && !hierarchy.Covered(source->parent))
-            copy->ui->offset[0] += 24;
-        copy->rotation = source->rotation;
-        copy->scale = source->scale;
-        copies.emplace(source, copy);
-    }
-
-    for (auto* source : originals)
-    {
-        const auto parent = copies.find(source->parent);
-        auto* copy = copies.at(source);
-        copy->parent = parent == copies.end() ? source->parent : parent->second;
-        const auto remap = [&](int& id) {
-            if (id <= 0) return;
-            const auto target = copies.find(scene.Find(id));
-            if (target != copies.end()) id = target->second->id;
-        };
-        for (auto& script : copy->scripts)
-            for (auto& [field, id] : script.references) remap(id);
-        if (copy->raycast) remap(copy->raycast->origin);
-        if (copy->player) remap(copy->player->holdObject);
-        if (copy->pickable)
-        {
-            remap(copy->pickable->target);
-            remap(copy->pickable->hand);
-        }
-        if (copy->look)
-        {
-            remap(copy->look->view);
-            remap(copy->look->body);
-        }
-        if (copy->ui) remap(copy->ui->toggleTarget);
+        // Preserve descendant names because Animator tracks bind by relative path.
+        if (hierarchy.Covered(source->parent)) continue;
+        auto* copy=copies.at(source);
+        const std::string base=source->name.substr(0,231)+" Copy";
+        auto name=base;
+        for (int suffix=2; !names.insert(name).second; ++suffix)
+            name=base+" "+std::to_string(suffix);
+        copy->SetName(name);
+        if (!copy->ui)
+            copy->position=Components(LocalPoint(source->parent,WorldPosition(*source)+glm::vec3(1.25f,0,0)));
+        else if (copy->IsWidget()) copy->ui->offset[0]+=24;
     }
     const auto previous = hierarchy.selected;
     GameObject* activeCopy = copies.at(selectedObject);
@@ -268,7 +210,7 @@ bool DrawNameField(GameObject& object, bool focus)
         ImGui::SetKeyboardFocusHere();
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::InputText("##name", buffer, sizeof(buffer), ImGuiInputTextFlags_AutoSelectAll))
-        object.name = buffer;
+        object.SetName(buffer);
     if (focus || ImGui::IsItemActive())
         ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
             EditorTheme::Accent, 4.0f, 2.0f);
@@ -757,7 +699,7 @@ void AssignImage(const std::filesystem::path& path, GameObject* image, GameObjec
     {
         AddSpecial(ObjectKind::Image, parent);
         image = selectedObject;
-        image->name = path.stem().u8string();
+        image->SetName(path.stem().u8string());
     }
     image->asset = texture->source = project.Reference(path);
     image->ui->image = texture;
@@ -1100,7 +1042,7 @@ void DrawVectorControl(const char* label, Vector3& value, float resetValue, floa
 
 void DrawSpecialInspector(GameObject& object)
 {
-    if (ComponentInspector::Section section{object, scene, Component::Camera, "Camera", sceneDirty, object.HasCamera()})
+    if (ComponentInspector::Section section{object, scene, ComponentKind::Camera, "Camera", sceneDirty, object.HasCamera()})
     {
         if (scene.Camera() == &object)
             ImGui::TextDisabled("Active camera");
@@ -1123,7 +1065,7 @@ void DrawSpecialInspector(GameObject& object)
             sceneDirty = true;
         }
     }
-    if (ComponentInspector::Section section{object, scene, Component::Light, object.KindName(), sceneDirty, object.light.has_value()})
+    if (ComponentInspector::Section section{object, scene, ComponentKind::Light, object.KindName(), sceneDirty, object.light.has_value()})
     {
         auto& light = *object.light;
         bool changed = ImGui::ColorEdit3("Color", light.color, ImGuiColorEditFlags_NoInputs);
@@ -1207,7 +1149,7 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
         const bool transition = animation.TransitionInspector(object);
         if (!transition && object.ui)
         {
-            if (ComponentInspector::Section section{object, scene, Component::UI, object.KindName(), sceneDirty})
+            if (ComponentInspector::Section section{object, scene, ComponentKind::UI, object.KindName(), sceneDirty})
             {
                 canvas.Inspector(object, scene);
                 if (object.kind == ObjectKind::Image)
@@ -1218,7 +1160,7 @@ void DrawInspector(const glm::vec2& position, const glm::vec2& size)
         }
         else if (!transition)
         {
-            if (ComponentInspector::Section section{object, scene, Component::Transform, "Transform", sceneDirty, object.transform})
+            if (ComponentInspector::Section section{object, scene, ComponentKind::Transform, "Transform", sceneDirty, object.transform})
             {
                 const Vector3 oldPosition = object.position;
                 const Vector3 oldRotation = object.rotation;
@@ -1913,7 +1855,7 @@ int main()
     pendingPlayScene = Scene{};
     project.ReleasePreviews();
     history = {}; // Release retained mesh and texture handles while OpenGL is current.
-    scene.GetObjects().clear();
+    scene.RestoreObjects({});
     if (SUCCEEDED(comStatus))
         CoUninitialize();
     renderer.Shutdown();

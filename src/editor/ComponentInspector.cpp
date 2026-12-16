@@ -192,7 +192,7 @@ bool SurfaceControls(float* color, bool alpha, float* tiling)
 
 int bindingObject = 0;
 int bindingAction = -1;
-Component bindingComponent = Component::Player;
+ComponentKind bindingComponent = ComponentKind::Player;
 bool consumed = false;
 
 std::string KeyLabel(int key)
@@ -216,7 +216,7 @@ std::string KeyLabel(int key)
     return "Key " + std::to_string(key);
 }
 
-void KeyField(GameObject& object, Component component, const char* action, int index, int key)
+void KeyField(GameObject& object, ComponentKind component, const char* action, int index, int key)
 {
     ImGui::PushID(index);
     ImGui::AlignTextToFramePadding();
@@ -287,7 +287,7 @@ void AddLook(GameObject& object, Scene& scene)
         }
 }
 
-void ComponentIcon(ImDrawList& draw, ImVec2 c, Component type, ObjectKind kind, Primitive primitive, Collider shape)
+void ComponentIcon(ImDrawList& draw, ImVec2 c, ComponentKind type, ObjectKind kind, Primitive primitive, Collider shape)
 {
     const auto blue = IM_COL32(125,202,255,255);
     const auto green = IM_COL32(106,230,177,255);
@@ -296,40 +296,40 @@ void ComponentIcon(ImDrawList& draw, ImVec2 c, Component type, ObjectKind kind, 
     const auto p = [c](float x,float y) { return ImVec2(c.x+x,c.y+y); };
     switch (type)
     {
-    case Component::MeshRenderer:
+    case ComponentKind::MeshRenderer:
         ObjectIcons::Draw(draw,c,15,ObjectKind::Spatial,Primitive::Cube);
         break;
-    case Component::Script:
+    case ComponentKind::Script:
         draw.AddLine(p(-3,-4),p(-7,0),blue,1.5f);
         draw.AddLine(p(-7,0),p(-3,4),blue,1.5f);
         draw.AddLine(p(3,-4),p(7,0),blue,1.5f);
         draw.AddLine(p(7,0),p(3,4),blue,1.5f);
         draw.AddLine(p(1,-6),p(-1,6),green,1.5f);
         break;
-    case Component::Raycast:
+    case ComponentKind::Raycast:
         draw.AddCircleFilled(p(-6,5), 2, blue);
         draw.AddLine(p(-5,4),p(5,-4),blue,1.5f);
         draw.AddCircle(p(5,-4),3,gold,12,1.5f);
         break;
-    case Component::Pickable:
+    case ComponentKind::Pickable:
         draw.AddRect(p(-5,-7),p(5,2),gold,2);
         draw.AddPolyline(std::array<ImVec2,4>{p(-7,2),p(-5,6),p(5,6),p(7,2)}.data(),4,green,1.5f);
         break;
-    case Component::Animator:
+    case ComponentKind::Animator:
         draw.AddRect(p(-7,-6),p(7,6),purple,2);
         draw.AddTriangleFilled(p(-2,-4),p(4,0),p(-2,4),purple);
         break;
-    case Component::Transform:
+    case ComponentKind::Transform:
         ObjectIcons::Draw(draw,c,15,ObjectKind::Spatial,Primitive::Empty);
         break;
-    case Component::Light:
-    case Component::UI:
+    case ComponentKind::Light:
+    case ComponentKind::UI:
         ObjectIcons::Draw(draw,c,15,kind,primitive);
         break;
-    case Component::Camera:
+    case ComponentKind::Camera:
         ObjectIcons::Draw(draw,c,15,ObjectKind::Camera,Primitive::Empty);
         break;
-    case Component::Collider:
+    case ComponentKind::Collider:
         if (shape == Collider::Capsule)
         {
             draw.AddRect(p(-5,-7),p(5,7),green,5,1.5f);
@@ -347,31 +347,31 @@ void ComponentIcon(ImDrawList& draw, ImVec2 c, Component type, ObjectKind kind, 
             draw.AddRect(p(-3,-3),p(3,3),green,1,1);
         }
         break;
-    case Component::RigidBody:
+    case ComponentKind::RigidBody:
         draw.AddCircle(p(0,-4),2.5f,gold,14,1.5f);
         draw.AddQuadFilled(p(-4,-2),p(4,-2),p(7,6),p(-7,6),gold);
         break;
-    case Component::Player:
+    case ComponentKind::Player:
         draw.AddCircleFilled(p(0,-5),2.6f,green,16);
         draw.AddLine(p(-6,-1),p(6,-1),green,1.8f);
         draw.AddLine(p(0,-1),p(0,2),green,2);
         for (float side : {-1.f,1.f})
             draw.AddLine(p(0,2),p(side*4,7),green,1.8f);
         break;
-    case Component::Look:
+    case ComponentKind::Look:
         draw.AddEllipse(c,{7,4.5f},blue,0,20,1.5f);
         draw.AddCircleFilled(c,2.3f,blue,12);
         break;
-    case Component::Material:
+    case ComponentKind::Material:
         draw.AddCircleFilled(c,7,purple,20);
         draw.AddCircleFilled(p(-2,-2),3,IM_COL32(245,231,255,255),16);
         draw.AddLine(p(1,4),p(4,1),IM_COL32(116,76,167,255),1.6f);
         break;
-    case Component::Count: break;
+    case ComponentKind::Count: break;
     }
 }
 
-bool ComponentMenuItem(Component type, const char* name, bool selected = false, bool enabled = true, Collider shape = Collider::None)
+bool ComponentMenuItem(ComponentKind type, const char* name, bool selected = false, bool enabled = true, Collider shape = Collider::None)
 {
     const auto start = ImGui::GetCursorScreenPos();
     const bool clicked = ImGui::MenuItem(ObjectIcons::MenuLabel(name).c_str(), nullptr, selected, enabled);
@@ -387,45 +387,45 @@ bool AddMenu(GameObject& object, Scene& scene, ProjectPanel& project)
     ImGui::TextDisabled("Add component");
     ImGui::Separator();
     bool added = true;
-    if (ComponentMenuItem(Component::Script, "New C++ Script"))
+    if (ComponentMenuItem(ComponentKind::Script, "New C++ Script"))
         added = object.AddScript(project.CreateScript());
     else if (object.ui)
         added = false;
-    else if (!object.transform && ComponentMenuItem(Component::Transform, "Transform"))
+    else if (!object.transform && ComponentMenuItem(ComponentKind::Transform, "Transform"))
         object.transform = true;
-    else if (ComponentMenuItem(Component::MeshRenderer, "Mesh Renderer", false, !object.meshRenderer))
+    else if (ComponentMenuItem(ComponentKind::MeshRenderer, "Mesh Renderer", false, !object.meshRenderer))
         object.meshRenderer.emplace();
-    else if (ComponentMenuItem(Component::Pickable, "Pickable Object", false, !object.pickable))
+    else if (ComponentMenuItem(ComponentKind::Pickable, "Pickable Object", false, !object.pickable))
         object.AddPickable();
-    else if (ComponentMenuItem(Component::Raycast, "Raycast", false, !object.raycast))
+    else if (ComponentMenuItem(ComponentKind::Raycast, "Raycast", false, !object.raycast))
         object.raycast.emplace();
-    else if (ComponentMenuItem(Component::Animator, "Animator", false, !object.animator))
+    else if (ComponentMenuItem(ComponentKind::Animator, "Animator", false, !object.animator))
         object.animator.emplace();
-    else if (ComponentMenuItem(Component::Material, "Material", false,
+    else if (ComponentMenuItem(ComponentKind::Material, "Material", false,
         !object.material && object.primitive != Primitive::Empty))
         object.material.emplace();
-    else if (ComponentMenuItem(Component::Collider, "Box Collider", object.collider == Collider::Box, true, Collider::Box))
+    else if (ComponentMenuItem(ComponentKind::Collider, "Box Collider", object.collider == Collider::Box, true, Collider::Box))
         object.collider = Collider::Box;
-    else if (ComponentMenuItem(Component::Collider, "Mesh Collider", object.collider == Collider::Mesh, object.primitive != Primitive::Empty, Collider::Mesh))
+    else if (ComponentMenuItem(ComponentKind::Collider, "Mesh Collider", object.collider == Collider::Mesh, object.primitive != Primitive::Empty, Collider::Mesh))
         object.collider = Collider::Mesh;
-    else if (ComponentMenuItem(Component::Collider, "Capsule Collider", object.collider == Collider::Capsule, true, Collider::Capsule))
+    else if (ComponentMenuItem(ComponentKind::Collider, "Capsule Collider", object.collider == Collider::Capsule, true, Collider::Capsule))
         object.collider = Collider::Capsule;
-    else if (ComponentMenuItem(Component::RigidBody, "Rigid Body", false, !object.rigidBody))
+    else if (ComponentMenuItem(ComponentKind::RigidBody, "Rigid Body", false, !object.rigidBody))
         object.rigidBody.emplace();
-    else if (ComponentMenuItem(Component::Camera, "Camera", false, !object.HasCamera()))
+    else if (ComponentMenuItem(ComponentKind::Camera, "Camera", false, !object.HasCamera()))
     {
         object.camera = true;
         if (!scene.mainCamera)
             scene.mainCamera = object.id;
     }
-    else if (ComponentMenuItem(Component::Player, "Player Controller", false, !object.player))
+    else if (ComponentMenuItem(ComponentKind::Player, "Player Controller", false, !object.player))
     {
         object.player.emplace();
         if (!object.rigidBody)
             object.rigidBody.emplace().mass = 75;
         object.collider = Collider::Capsule;
     }
-    else if (ComponentMenuItem(Component::Look, "Look Controller", false, !object.look))
+    else if (ComponentMenuItem(ComponentKind::Look, "Look Controller", false, !object.look))
         AddLook(object, scene);
     else
         added = false;
@@ -448,7 +448,7 @@ bool ApplyMaterialImage(GameObject& object, ProjectPanel& project, const std::fi
         if (create) object.material.reset();
         return false;
     }
-    object.disabled.reset(size_t(Component::Material));
+    object.disabled.reset(size_t(ComponentKind::Material));
     return true;
 }
 
@@ -485,7 +485,7 @@ bool DropTexture(double x, double y, int count, const char** paths, Scene& scene
     return true;
 }
 
-Section::Section(GameObject& object, Scene& scene, Component type, const char* name, bool& changed, bool present, ScriptComponent* script)
+Section::Section(GameObject& object, Scene& scene, ComponentKind type, const char* name, bool& changed, bool present, ScriptComponent* script)
 {
     if (!present)
         return;
@@ -597,7 +597,7 @@ void PollBinding(GLFWwindow* window, GameObject* selected)
     if (bindingAction < 0)
         return;
     if (!selected || selected->id != bindingObject || !selected->Enabled(bindingComponent) ||
-        (bindingComponent == Component::Player ? !selected->player : !selected->pickable) ||
+        (bindingComponent == ComponentKind::Player ? !selected->player : !selected->pickable) ||
         ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1) || glfwGetKey(window, GLFW_KEY_ESCAPE))
     {
         bindingAction = -1;
@@ -614,7 +614,7 @@ void PollBinding(GLFWwindow* window, GameObject* selected)
             else
                 keys[bindingAction] = key;
         };
-        if (bindingComponent == Component::Player) bind(selected->player->keys);
+        if (bindingComponent == ComponentKind::Player) bind(selected->player->keys);
         else bind(selected->pickable->keys);
         consumed = true;
         bindingAction = -1;
@@ -624,7 +624,7 @@ void PollBinding(GLFWwindow* window, GameObject* selected)
 
 void DrawMeshRenderer(GameObject& object, Scene& scene, ProjectPanel& project, bool& dirty)
 {
-    Section section{object, scene, Component::MeshRenderer, "Mesh Renderer", dirty, object.meshRenderer.has_value()};
+    Section section{object, scene, ComponentKind::MeshRenderer, "Mesh Renderer", dirty, object.meshRenderer.has_value()};
     if (!section) return;
     auto& settings = *object.meshRenderer;
     const auto assign = [&](Primitive primitive, std::shared_ptr<Model> model = {},
@@ -734,7 +734,7 @@ bool DrawScripts(GameObject& object, Scene& scene, ProjectPanel& project)
     {
         ImGui::PushID(script.file.get());
         const auto title = script.file->stem().u8string();
-        if (Section section{object,scene,Component::Script,title.c_str(),changed,true,&script})
+        if (Section section{object,scene,ComponentKind::Script,title.c_str(),changed,true,&script})
         {
             if (ImGui::Button("Edit script", {-1,0})) project.EditScript(*script.file);
             ImGui::SetItemTooltip("%s", script.file->u8string().c_str());
@@ -767,7 +767,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
 {
     bool changed = AddMenu(object, scene, project);
 
-    if (Section section{object, scene, Component::Material, "Material", changed, object.material.has_value()})
+    if (Section section{object, scene, ComponentKind::Material, "Material", changed, object.material.has_value()})
     {
         auto& material = *object.material;
         changed |= DrawTextureSlot(object, project);
@@ -787,7 +787,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
         changed |= slider("Smoothness", material.smoothness);
         changed |= ImGui::Checkbox("Receive shadows", &material.receiveShadows);
     }
-    if (Section section{object, scene, Component::Raycast, "Raycast", changed, object.raycast.has_value()})
+    if (Section section{object, scene, ComponentKind::Raycast, "Raycast", changed, object.raycast.has_value()})
     {
         auto& ray = *object.raycast;
         ObjectField("Origin", scene, ray.origin, 0, false, object.player ? "Player view" : "This object");
@@ -795,7 +795,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
         ImGui::Checkbox("Include meshes", &ray.includeMeshes);
         ImGui::SetItemTooltip("Also check visible meshes without colliders");
     }
-    if (Section section{object, scene, Component::Pickable, "Pickable Object", changed, object.pickable.has_value()})
+    if (Section section{object, scene, ComponentKind::Pickable, "Pickable Object", changed, object.pickable.has_value()})
     {
         auto& pickup = *object.pickable;
         const int previous = pickup.target;
@@ -818,7 +818,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
         if (ImGui::DragFloat3("##offset", offset, .01f, 0, 0, "%.2f"))
             pickup.offset = {offset[0],offset[1],offset[2]};
         const auto action = [&](const char* label, PickableObject::Action index) {
-            KeyField(object, Component::Pickable, label, index, pickup.keys[index]);
+            KeyField(object, ComponentKind::Pickable, label, index, pickup.keys[index]);
         };
         action("Pick up", PickableObject::Pickup);
         action("Drop", PickableObject::Drop);
@@ -827,7 +827,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
     }
     if (object.collider != Collider::None)
     {
-        if (Section section{object, scene, Component::Collider, "Collider", changed})
+        if (Section section{object, scene, ComponentKind::Collider, "Collider", changed})
         {
             int shape = int(object.collider) - 1;
             const char* names[] = {"Box", "Mesh", "Capsule"};
@@ -862,7 +862,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
     }
     if (object.rigidBody)
     {
-        if (Section section{object, scene, Component::RigidBody, "Rigid Body", changed})
+        if (Section section{object, scene, ComponentKind::RigidBody, "Rigid Body", changed})
         {
             auto& body = *object.rigidBody;
             Field("Mass (kg)", body.mass, 0.1f, 0.01f, 100000);
@@ -875,7 +875,7 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
     }
     if (object.player)
     {
-        if (Section section{object, scene, Component::Player, "Player Controller", changed})
+        if (Section section{object, scene, ComponentKind::Player, "Player Controller", changed})
         {
             auto& player = *object.player;
             if (!object.BodyActive())
@@ -885,12 +885,12 @@ bool Draw(GameObject& object, Scene& scene, ProjectPanel& project)
             Field("Reach", player.reach, .05f, .1f, 100);
             const char* actions[] = {"Forward", "Backward", "Left", "Right"};
             for (int i = 0; i < int(player.keys.size()); ++i)
-                KeyField(object, Component::Player, actions[i], i, player.keys[i]);
+                KeyField(object, ComponentKind::Player, actions[i], i, player.keys[i]);
         }
     }
     if (object.look)
     {
-        if (Section section{object, scene, Component::Look, "Look Controller", changed})
+        if (Section section{object, scene, ComponentKind::Look, "Look Controller", changed})
         {
             auto& look = *object.look;
             ObjectField("View", scene, look.view, look.body);
